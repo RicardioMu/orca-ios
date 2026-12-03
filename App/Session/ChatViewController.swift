@@ -1306,6 +1306,11 @@ final class ChatViewController: UIViewController {
           let view = sizing ?? make()
           sizing = view
           configure(view, line, true)
+          // A wrapping label remembers the width it was last laid out at, and would wrap the next row's words
+          // at the last row's: lay the copy out at this width first, as a cell on screen is.
+          view.frame = CGRect(x: 0, y: 0, width: width, height: 10_000)
+          view.setNeedsLayout()
+          view.layoutIfNeeded()
           return Self.fit(view, width: width)
         }
       )
