@@ -10,6 +10,11 @@ final class SessionViewController: UIViewController {
   private let content = UIView()
   private let stripEdge = UIScrollEdgeElementContainerInteraction()
   private var tabs = SessionTabs()
+  /// The desktop's own list, before the tabs being closed here are left out of it.
+  private var hostTabs = SessionTabs()
+  /// Tabs closed here that the desktop may still list: left out of the strip at once, whether or not the
+  /// desktop can be reached. `sending` while the close is on its way; `acceptedAt` once the desktop took it.
+  private var closing: [String: (sending: Bool, acceptedAt: Date?)] = [:]
   private var tabsTask: Task<Void, Never>?
   private var shownTabId: String?
   private var chats: [String: ChatViewController] = [:]
@@ -85,12 +90,7 @@ final class SessionViewController: UIViewController {
       let selector = self.selector
       Task { await api.activateTab(tab.id, worktree: selector) }
     }
-    strip.onClose = { [weak self] tab in
-      guard let self else { return }
-      let api = self.session.api
-      let selector = self.selector
-      self.run { try await api.closeTab(tab.id, worktree: selector) }
-    }
+    strip.onClose = { [weak self] tab in self?.close(tab) }
     strip.newTabMenu = { [weak self] in self?.newTabMenu() ?? UIMenu() }
     stripEdge.edge = .top
     strip.addInteraction(stripEdge)
@@ -165,7 +165,25 @@ final class SessionViewController: UIViewController {
   /// `cached`: the tabs from last time, shown until the desktop's own list arrives; an empty workspace isn't
   /// concluded from them.
   private func apply(_ next: SessionTabs, cached: Bool = false) {
+    hostTabs = next
     var next = next
+    if !closing.isEmpty {
+      let listed = Set(next.tabs.map(\.id))
+      for (id, state) in closing where !cached {
+        if !listed.contains(id) {
+          // Gone from the desktop's list: closed.
+          closing[id] = nil
+        } else if let acceptedAt = state.acceptedAt {
+          // Taken but still listed after a while: the desktop kept it after all, so it shows again.
+          if Date().timeIntervalSince(acceptedAt) > 10 { closing[id] = nil }
+        } else if !state.sending {
+          // The close never got there (the desktop wasn't reachable): it goes now that its list is back.
+          sendClose(id)
+        }
+      }
+      next.tabs.removeAll { closing[$0.id] != nil }
+      if let active = next.activeTabId, closing[active] != nil { next.activeTabId = nil }
+    }
     if tabsLoaded && !cached { next.retainTerminalChats(from: tabs) }
     tabs = next
     tabsLoaded = !cached
@@ -207,6 +225,57 @@ final class SessionViewController: UIViewController {
     }
     let state = worktree?.displayStatus ?? "idle"
     return state == "monitoring" ? "idle" : state
+  }
+
+  /// Closes a tab: it leaves the strip now, and the desktop is told as soon as it can be.
+  private func close(_ tab: SessionTab) {
+    // What shows next is the reader's choice, not the desktop's last word on it: the tab they are on if
+    // another was closed, else the one beside the closed tab.
+    let open = tabs.tabs
+    if tab.id != shownTabId {
+      hostTabs.activeTabId = shownTabId
+    } else if let index = open.firstIndex(where: { $0.id == tab.id }) {
+      hostTabs.activeTabId = (index + 1 < open.count ? open[index + 1] : index > 0 ? open[index - 1] : nil)?.id
+    }
+    closing[tab.id] = (false, nil)
+    sendClose(tab.id)
+    apply(hostTabs, cached: !tabsLoaded)
+  }
+
+  private func sendClose(_ id: String) {
+    closing[id]?.sending = true
+    let api = session.api
+    let selector = selector
+    Task { [weak self] in
+      do {
+        let closed = try await api.closeTab(id, worktree: selector)
+        guard let self, self.closing[id] != nil else { return }
+        if closed {
+          self.closing[id] = (false, Date())
+        } else {
+          self.keepTab(id, code: nil)
+        }
+      } catch let error as RPCError {
+        self?.keepTab(id, code: error.code)
+      } catch {
+        // Not reached. It stays out of the strip and is sent again when the desktop's list arrives.
+        self?.closing[id]?.sending = false
+      }
+    }
+  }
+
+  /// The desktop answered that the tab stays: it comes back, with why.
+  private func keepTab(_ id: String, code: String?) {
+    guard closing.removeValue(forKey: id) != nil else { return }
+    apply(hostTabs, cached: !tabsLoaded)
+    let message = code == "runtime_unavailable"
+      ? String(
+        localized: "session.useCloseActions.closeFailedDesktopNotReady",
+        defaultValue: "Couldn't close the tab. Orca on your computer is still loading. Try again in a moment.")
+      : String(localized: "session.useCloseActions.closeFailed", defaultValue: "Couldn't close the tab. Try again.")
+    let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: String(localized: "common.ok", defaultValue: "OK"), style: .default))
+    present(alert, animated: true)
   }
 
   private func updateStrip() {

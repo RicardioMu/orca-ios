@@ -130,9 +130,12 @@ public struct HostAPI: Sendable {
     await connection.notify("session.tabs.activate", ["worktree": .string(selector), "tabId": .string(tabId)])
   }
 
-  public func closeTab(_ tabId: String, worktree selector: String) async throws {
-    _ = try await connection.request(
+  /// Closes a tab. False when the host answered but kept it open (`refused` in its reply).
+  @discardableResult
+  public func closeTab(_ tabId: String, worktree selector: String) async throws -> Bool {
+    let reply = try await connection.request(
       "session.tabs.close", ["worktree": .string(selector), "tabId": .string(tabId), "reason": "user"])
+    return reply["refused"]?.boolValue != true
   }
 
   /// Opens a new agent chat tab (`agentSession.create`). A refusal inside the reply is thrown as an RPCError.
