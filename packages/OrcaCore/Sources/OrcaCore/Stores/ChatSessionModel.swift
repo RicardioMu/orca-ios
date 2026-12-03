@@ -59,6 +59,10 @@ public final class ChatSessionModel {
   public private(set) var isStopping = false
 
   @ObservationIgnored private let api: HostAPI
+  /// What each send wrote, kept while it is unsettled so it can be written again.
+  @ObservationIgnored private var writes: [String: (body: JSONValue, queue: Bool)] = [:]
+  @ObservationIgnored private var writing: Set<String> = []
+  @ObservationIgnored private var resent: Set<String> = []
   /// An image this phone sent, with the host path its message will name: the chat keeps it as the
   /// message's preview (imagePreviewsByMessageId), since the host may refuse to send a large one back.
   @ObservationIgnored public var onImageUploaded: ((String, Data) -> Void)?
@@ -422,6 +426,8 @@ public final class ChatSessionModel {
       isStopping = false
     }
     reconcilePending()
+    // A snapshot follows a reconnect: what it doesn't name, the host never took.
+    if type == "snapshot" { resendUnconfirmed(reconnected: true) }
   }
 
   /// The journal is the truth about a send once it names it.
@@ -509,7 +515,31 @@ public final class ChatSessionModel {
       $0.state = .sending
       $0.imagePaths = imagePaths
     }
+    writes[operationId] = (body, queue)
     await write(operationId: operationId, body: body, queue: queue, retryOnStaleFence: true)
+  }
+
+  /// Writes a send again that failed or was never confirmed. It keeps its operation id, so a host that
+  /// did take it the first time doesn't take it twice.
+  public func retry(_ id: String) async {
+    guard let send = pending.first(where: { $0.id == id }), let write = writes[id], !writing.contains(id) else { return }
+    switch send.state {
+    case .failed, .unconfirmed: break
+    default: return
+    }
+    update(id) { $0.state = .sending }
+    await self.write(operationId: id, body: write.body, queue: write.queue, retryOnStaleFence: true)
+  }
+
+  /// Sends whose reply was lost (the app left the screen, the connection dropped) and that the journal
+  /// doesn't name go out again: once shortly after the loss, and once each time the chat reconnects.
+  /// Past that it is the person's call.
+  private func resendUnconfirmed(reconnected: Bool = false) {
+    for send in pending where send.state == .unconfirmed && transcript.submissions[send.id] == nil {
+      guard reconnected || resent.insert(send.id).inserted, !writing.contains(send.id) else { continue }
+      let id = send.id
+      Task { await self.retry(id) }
+    }
   }
 
   /// Uploads one attachment to the host and returns where it put it. The composer calls this as soon as
@@ -533,6 +563,8 @@ public final class ChatSessionModel {
   public static func uploadFailure(_ error: Error) -> String { describeUpload(error) }
 
   private func write(operationId: String, body: JSONValue, queue: Bool = false, retryOnStaleFence: Bool) async {
+    writing.insert(operationId)
+    defer { writing.remove(operationId) }
     var fields: [String: JSONValue] = ["body": body]
     if queue { fields["delivery"] = "queue-if-active" }
     let mutation = AgentSessionMutation(
@@ -549,6 +581,7 @@ public final class ChatSessionModel {
         if code == "agent_session_checkpoint_stale", retryOnStaleFence {
           // The stream carries the new fence; give it a moment to land, then try once more.
           try? await Task.sleep(for: .milliseconds(400))
+          writing.remove(operationId)
           await write(operationId: operationId, body: body, queue: queue, retryOnStaleFence: false)
         } else {
           update(operationId) { $0.state = .failed(reason: message.isEmpty ? code : message) }
@@ -557,6 +590,12 @@ public final class ChatSessionModel {
     } catch {
       // Unknown, not failed: the journal's submission row settles it.
       update(operationId) { $0.state = .unconfirmed }
+      // The reply can be lost after the chat is already back (a request left hanging while the app was
+      // away): no snapshot is coming to prompt another try, so one follows shortly.
+      Task { [weak self] in
+        try? await Task.sleep(for: .seconds(2))
+        self?.resendUnconfirmed()
+      }
     }
   }
 
@@ -566,6 +605,7 @@ public final class ChatSessionModel {
     guard let index = pending.firstIndex(where: { $0.id == id }) else {
       return nil
     }
+    writes[id] = nil
     return pending.remove(at: index)
   }
 

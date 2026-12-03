@@ -295,6 +295,10 @@ final class ChatViewController: UIViewController {
       rows: model.rows, expanded: expanded, openThoughts: openThoughts, openRuns: openRuns, transcript: model.transcript,
       showsQuestionCalls: model.isTerminalChat)
     if model.isTerminalChat { updateTerminalStatus() }
+    if let open = retrySheet, !(projection.pending[open.id].map(Self.isStuck) ?? false) {
+      retrySheet = nil
+      if presentedViewController === open.sheet { dismiss(animated: true) }
+    }
     var snapshot = NSDiffableDataSourceSnapshot<Int, ChatLine>()
     snapshot.appendSections([0])
     snapshot.appendItems(projection.lines)
@@ -1099,6 +1103,42 @@ final class ChatViewController: UIViewController {
     collection.scrollToItem(at: indexPath, at: .top, animated: true)
   }
 
+  /// A send that neither went nor is on its way: the host refused it, or its reply never came.
+  private static func isStuck(_ send: PendingSend) -> Bool {
+    switch send.state {
+    case .failed, .unconfirmed: true
+    default: false
+    }
+  }
+
+  /// A message that didn't go: send it again, or take it out of the chat.
+  private func offerRetry(_ send: PendingSend) {
+    let reason: String =
+      if case .failed(let reason) = send.state, !reason.isEmpty { reason } else {
+        String(localized: "session.failure.unconfirmed", defaultValue: "Couldn't confirm whether this was sent. It hasn't been resent.")
+      }
+    let sheet = UIAlertController(
+      title: String(localized: "session.structuredSendDelivery.messageNotSent", defaultValue: "Message not sent"), message: reason,
+      preferredStyle: .actionSheet)
+    sheet.addAction(
+      UIAlertAction(title: String(localized: "common.retry", defaultValue: "Retry"), style: .default) { [weak self] _ in
+        guard let self else { return }
+        self.followsBottom = true
+        Task { await self.model.retry(send.id) }
+      })
+    sheet.addAction(
+      UIAlertAction(title: String(localized: "common.delete", defaultValue: "Delete"), style: .destructive) { [weak self] _ in
+        self?.model.discard(send.id)
+      })
+    sheet.addAction(UIAlertAction(title: String(localized: "common.cancel", defaultValue: "Cancel"), style: .cancel))
+    sheet.popoverPresentationController?.sourceView = composer
+    retrySheet = (send.id, sheet)
+    present(sheet, animated: true)
+  }
+
+  /// The sheet offering to resend a message, closed if the message goes on its own meanwhile.
+  private var retrySheet: (id: String, sheet: UIAlertController)?
+
   private func say(_ message: String) {
     let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
     alert.addAction(UIAlertAction(title: String(localized: "common.ok", defaultValue: "OK"), style: .default))
@@ -1329,7 +1369,10 @@ final class ChatViewController: UIViewController {
         }
       case .pending(let id):
         if let send = self.projection.pending[id] {
-          view.show(text: send.text, images: Self.localImages(send.attachments), at: nil, sending: true)
+          let stuck = Self.isStuck(send)
+          view.show(
+            text: send.text, images: Self.localImages(send.attachments), at: nil, sending: true,
+            notice: stuck ? String(localized: "session.structuredSendDelivery.messageNotSent", defaultValue: "Message not sent") : nil)
           view.onOpenImage = { [weak self] index in self?.openImage(ownerId: id, index: index) }
         }
       default: break
@@ -1804,6 +1847,7 @@ extension ChatViewController: UICollectionViewDelegateFlowLayout {
     // A live thought opens too, and its words stream in under it.
     case .thoughts: return true
     case .prompt(let id): return projection.items[id].map(ChatProjection.isWaiting) ?? false
+    case .pending(let id): return projection.pending[id].map(Self.isStuck) ?? false
     default: return false
     }
   }
@@ -1843,6 +1887,8 @@ extension ChatViewController: UICollectionViewDelegateFlowLayout {
       collection.performBatchUpdates(nil)
     case .prompt(let id):
       if let item = projection.items[id] { presentPrompt(item) }
+    case .pending(let id):
+      if let send = projection.pending[id] { offerRetry(send) }
     case .subagent(let itemId, let agentId):
       if let agent = subagent(itemId: itemId, agentId: agentId) { openSubagent(agent) }
     case .agentStarted(let id):

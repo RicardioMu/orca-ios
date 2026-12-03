@@ -432,6 +432,8 @@ final class UserMessageView: UIView {
   private let quoted = ChatQuoteBlock()
   private let meta: MessageMetaView
   private let images = ChatImageStack()
+  /// "Message not sent", where the time goes once a message is in the journal.
+  private let notice = TextLabel(size: Typography.metaSize + 1, color: Palette.statusRed, alignment: .right)
   private var raw = ""
   /// Opens the message's image at that index in the viewer.
   var onOpenImage: ((Int) -> Void)? {
@@ -457,8 +459,13 @@ final class UserMessageView: UIView {
     bubble.addSubview(column)
     addSubview(bubble)
     addSubview(meta)
+    addSubview(notice)
+    notice.isHidden = true
     meta.onCopy = { [weak self] in ChatClipboard.copy(self?.raw ?? "") }
     NSLayoutConstraint.activate([
+      notice.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Spacing.lg),
+      notice.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: Spacing.lg),
+      notice.centerYAnchor.constraint(equalTo: meta.centerYAnchor),
       bubble.topAnchor.constraint(equalTo: topAnchor, constant: Spacing.sm),
       bubble.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Spacing.lg),
       bubble.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: Spacing.lg),
@@ -479,8 +486,11 @@ final class UserMessageView: UIView {
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   func show(
-    text value: String, images sources: [ImageViewerController.Source] = [], at time: Double?, sending: Bool
+    text value: String, images sources: [ImageViewerController.Source] = [], at time: Double?, sending: Bool,
+    notice problem: String? = nil
   ) {
+    notice.text = problem
+    notice.isHidden = problem == nil
     raw = value
     // A quote it opens with draws as its own block over the words.
     let parts = ChatQuote.split(value)
@@ -490,7 +500,8 @@ final class UserMessageView: UIView {
     images.show(sources)
     if let time { meta.set(time: time) }
     meta.isHidden = time == nil
-    bubble.alpha = sending ? 0.6 : 1
+    // One that didn't go keeps its full colour: it is waiting on the person, not on the host.
+    bubble.alpha = sending && problem == nil ? 0.6 : 1
   }
 
   override func traitCollectionDidChange(_ previous: UITraitCollection?) {
