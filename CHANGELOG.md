@@ -5,6 +5,16 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-03
+
+### Fixed
+
+- A message sent after a shorter one could leave a tall empty gap under its bubble, most of a screen
+  for one with an image. New in 0.1.5.
+- A message that hadn't gone out when the app left for the background stayed dimmed in the chat until
+  the app was restarted. It is sent again when the chat reconnects; one that still doesn't go says
+  "Message not sent", and tapping it offers Retry or Delete.
+
 ## [0.1.5] - 2026-12-03
 
 ### Changed
