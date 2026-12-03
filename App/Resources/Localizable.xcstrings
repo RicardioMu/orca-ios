@@ -91095,19 +91095,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Two-line mode"
+            "value": "Mini status bar"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "双行模式"
+            "value": "迷你状态条"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "雙行模式"
+            "value": "迷你狀態列"
           }
         }
       }
@@ -91742,19 +91742,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Two-line mode cycles through working agents on your paired desktops. The session's ⋯ menu opens Picture in Picture at any time."
+            "value": "The mini status bar cycles through working agents on your paired desktops. The session's ⋯ menu opens Picture in Picture at any time."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "双行模式轮换显示各台已配对主机上正在工作的智能体。可从会话的 ⋯ 菜单手动打开画中画。"
+            "value": "迷你状态条会轮流显示已配对桌面上正在工作的智能体。会话的 ⋯ 菜单可随时打开画中画。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "雙行模式輪換顯示各台已配對主機上正在工作的代理。可從工作階段的 ⋯ 選單手動開啟子母畫面。"
+            "value": "迷你狀態列會輪流顯示已配對桌面上正在工作的代理。工作階段的 ⋯ 選單可隨時開啟子母畫面。"
           }
         }
       }
