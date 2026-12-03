@@ -5,6 +5,14 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-03
+
+### Fixed
+
+- A tab on a workspace that hadn't connected couldn't be closed. A tab now leaves the strip as soon as
+  it is closed, and the desktop is told then or when it is next reachable.
+- A close the desktop refused did nothing. The tab stays and the app says it couldn't be closed.
+
 ## [0.1.6] - 2026-12-03
 
 ### Fixed
