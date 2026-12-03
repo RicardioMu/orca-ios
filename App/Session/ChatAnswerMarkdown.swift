@@ -58,6 +58,10 @@ final class ChatAnswerMarkdownView: UIView {
   /// landing as a block. Set by the chat for replies arriving now, not for history scrolled to.
   var reveals = false
 
+  /// A copy that never shows, kept to measure rows before they do: its words land whole and at once, so
+  /// the height read right after `show` is the final one.
+  var measures = false
+
   private var target: (text: String, streaming: Bool, identity: String)?
   private var revealed = 0
   private var revealLink: CADisplayLink?
@@ -113,16 +117,17 @@ final class ChatAnswerMarkdownView: UIView {
       themeKey = settings
       markdown.theme = Self.theme(settings)
     }
-    guard text != shown || markdown.isStreaming != streaming else { return }
+    let animates = streaming && !measures
+    guard text != shown || markdown.isStreaming != animates else { return }
     let first = markdown.streamIdentity != AnyHashable(identity)
     // A row put to another reply sizes itself as it comes on screen; only the same reply growing (streaming
     // or typing out) needs the list told.
     grows = !first
     markdown.streamIdentity = identity
-    markdown.isStreaming = streaming
+    markdown.isStreaming = animates
     shown = text
     let content = MarkdownContent(markdown: Self.linkingPaths(text), theme: markdown.theme, isStreaming: streaming)
-    if first || !streaming {
+    if first || !animates {
       markdown.setContentImmediately(content)
     } else {
       markdown.setContent(content)

@@ -672,6 +672,11 @@ final class AnswerView: UIView {
     didSet { body.onRevealFinished = onRevealFinished }
   }
   var isRevealing: Bool { body.isRevealing }
+  /// Measures rows instead of showing one (see ChatAnswerMarkdownView.measures).
+  var measures: Bool {
+    get { body.measures }
+    set { body.measures = newValue }
+  }
 
   /// Selected words, sent to the composer as a quote.
   var onQuote: ((String) -> Void)? {

@@ -9,11 +9,11 @@ import UniformTypeIdentifiers
 final class ChatViewController: UIViewController {
   let model: ChatSessionModel
   private let transcriptGround: UIColor
-  /// The row on screen when an older page was asked for, and how far below the top it sat.
-  private var olderAnchor: (line: ChatLine, y: CGFloat)?
+  /// An older page was asked for and its rows are not in yet.
+  private var olderPending = false
   private var lastInvisiblePage: TranscriptCursor?
 
-  private lazy var collection = UICollectionView(frame: .zero, collectionViewLayout: Self.layout(background: transcriptGround))
+  private lazy var collection = UICollectionView(frame: .zero, collectionViewLayout: Self.layout())
   /// Runs under the navigation bar and the tab strip, which blur it with the soft scroll edge.
   var edgeScrollView: UIScrollView { collection }
   private var dataSource: UICollectionViewDiffableDataSource<Int, ChatLine>!
@@ -32,6 +32,14 @@ final class ChatViewController: UIViewController {
     didSet { lineIndex = Dictionary(projection.lines.enumerated().map { ($1, $0) }, uniquingKeysWith: { first, _ in first }) }
   }
   private var lineIndex: [ChatLine: Int] = [:]
+  /// Every row's height, measured before the row shows and kept until what it draws changes. Nothing is
+  /// estimated, so nothing moves when a row comes on screen.
+  private var heights: [ChatLine: (stamp: RowStamp, height: CGFloat)] = [:]
+  private var measuredWidth: CGFloat = 0
+  /// Measures a row on a copy of its view that never shows.
+  private var measureRow: (ChatLine, CGFloat) -> CGFloat = { _, _ in 1 }
+  /// Rows on screen whose words type out or stream: these report their own height as it grows.
+  private var liveRows: [ChatLine: UICollectionViewCell] = [:]
   private var expanded: Set<String> = []
   private var openThoughts: Set<String> = []
   /// Activity lines opened to their calls, and calls opened to their input and output.
@@ -228,7 +236,8 @@ final class ChatViewController: UIViewController {
         var snapshot = self.dataSource.snapshot()
         snapshot.reconfigureItems(snapshot.itemIdentifiers)
         self.dataSource.apply(snapshot, animatingDifferences: false)
-        self.collection.collectionViewLayout.invalidateLayout()
+        self.heights.removeAll()
+        self.relayout()
       }
     }
     if model.isTerminalChat {
@@ -267,6 +276,12 @@ final class ChatViewController: UIViewController {
       top = !dock.isHidden ? dock.frame.minY : !quoteBar.isHidden ? quoteBar.frame.minY : composer.frame.minY
     }
     let bottom = view.bounds.height - top + Spacing.sm - view.safeAreaInsets.bottom
+    // Rows wrap at the list's width: a new width measures them all again.
+    if collection.bounds.width != measuredWidth {
+      measuredWidth = collection.bounds.width
+      heights.removeAll()
+      relayout()
+    }
     if collection.contentInset.bottom != bottom {
       collection.contentInset.bottom = bottom
       collection.verticalScrollIndicatorInsets.bottom = bottom
@@ -289,14 +304,30 @@ final class ChatViewController: UIViewController {
     // A tap that opens or closes a row animates it, so its contents unfold instead of popping in.
     let animated = folding || animatesNextChange
     animatesNextChange = false
-    dataSource.apply(snapshot, animatingDifferences: animated) { [weak self] in
-      guard let self else { return }
-      if self.followsBottom {
-        self.scrollToBottom(animated: false)
-      } else {
-        self.keepOlderAnchor()
-        self.clampOffset()
+    let firstLine = dataSource.snapshot().itemIdentifiers.first
+    let stale = dropStaleHeights()
+    if animated {
+      dataSource.apply(snapshot, animatingDifferences: true) { [weak self] in
+        guard let self else { return }
+        if self.followsBottom { self.scrollToBottom(animated: false) } else { self.clampOffset() }
       }
+      // Rows that only changed height move to it with the rest.
+      if stale { collection.performBatchUpdates(nil) }
+    } else {
+      // Whatever changes above the reader (an older page read in, a row resized), the row they are on stays put.
+      let anchor = followsBottom ? nil : visibleAnchor()
+      dataSource.apply(snapshot, animatingDifferences: false)
+      collection.layoutIfNeeded()
+      if readLiveHeights() || stale {
+        collection.collectionViewLayout.invalidateLayout()
+        collection.layoutIfNeeded()
+      }
+      hold(anchor)
+    }
+    if olderPending, projection.lines.first != firstLine {
+      olderPending = false
+      // Still near the top: the next page now, not when the reader hits the edge.
+      DispatchQueue.main.async { [weak self] in self?.loadOlderNearTop() }
     }
     if !model.isTerminalChat { composer.setWorking(model.isWorking) }
     // A turn's end moves the goal's time and status; read them again.
@@ -734,23 +765,143 @@ final class ChatViewController: UIViewController {
     }
   }
 
-  /// A streaming answer laid out a longer document after its row was sized: size the rows again, and stay
-  /// at the end if the reader was there.
-  /// Waits for the next turn of the main loop: a row can report while the collection view is still
-  /// preparing it, and laying the collection out from inside that is an assertion. Several reports in one
-  /// turn settle once.
-  private func answerGrew() {
-    guard !answerGrowthPending else { return }
-    answerGrowthPending = true
+  /// A row typing out or streaming needs another height. Waits for the next turn of the main loop: a row
+  /// can report while the collection view is still preparing it, and laying the collection out from
+  /// inside that is an assertion. Several reports in one turn settle once.
+  private func rowGrew(relayout always: Bool = false) {
+    if always { relayoutPending = true }
+    guard !rowGrowthPending else { return }
+    rowGrowthPending = true
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      self.answerGrowthPending = false
-      self.collection.collectionViewLayout.invalidateLayout()
-      if self.followsBottom { self.scrollToBottom(animated: false) }
+      self.rowGrowthPending = false
+      let changed = self.readLiveHeights()
+      if changed || self.relayoutPending { self.relayout() }
+      self.relayoutPending = false
     }
   }
 
-  private var answerGrowthPending = false
+  private var rowGrowthPending = false
+  private var relayoutPending = false
+
+  /// What a row draws that its height depends on. A row is measured again only when this changes.
+  private enum RowStamp: Equatable {
+    case fixed
+    case words(String, images: Int, settled: Bool)
+    case item(TranscriptItem)
+    case activity(ActivityLook)
+    case call(TranscriptItem.ToolCall)
+    case images(Int)
+    case files([String], partial: Bool)
+    case work(running: Bool)
+  }
+
+  private func stamp(_ line: ChatLine) -> RowStamp {
+    switch line {
+    case .user(let id):
+      guard let item = projection.items[id], case .message(let message) = item.body else { return .fixed }
+      return .words(message.text, images: message.imagePaths.count, settled: true)
+    case .pending(let id):
+      guard let send = projection.pending[id] else { return .fixed }
+      return .words(send.text, images: send.attachments.count, settled: false)
+    case .answer(let id), .thoughtText(let id):
+      guard let item = projection.items[id], case .message(let message) = item.body else { return .fixed }
+      let settled = if case .answer = line { projection.finalAnswers.contains(id) } else { !message.isStreaming }
+      return .words(message.text, images: 0, settled: settled)
+    case .workItem(let id):
+      return projection.items[id].map(RowStamp.item) ?? .fixed
+    case .call(let id):
+      // Closed, a call is one line whatever it ran.
+      guard openCalls.contains(id), let item = projection.items[id], case .toolCall(let call) = item.body else { return .fixed }
+      return .call(call)
+    case .viewedImages(let key):
+      return .images(projection.viewedImages[key]?.count ?? 0)
+    case .files(let key):
+      let list = projection.files[key] ?? []
+      return .files(list.map(\.path), partial: list.contains(where: \.truncated))
+    case .work(let key):
+      return .work(running: projection.work[key]?.running ?? false)
+    case .run, .thoughts, .prompt, .subagent, .agentStarted, .agentMail, .working:
+      return activityLook(line).map(RowStamp.activity) ?? .fixed
+    case .notice:
+      return .fixed
+    }
+  }
+
+  /// Forgets the height of each row whose content changed, so it is measured again before it shows.
+  /// Rows that size themselves on screen keep theirs until they report.
+  private func dropStaleHeights() -> Bool {
+    var stale = false
+    var kept: [ChatLine: (stamp: RowStamp, height: CGFloat)] = [:]
+    kept.reserveCapacity(heights.count)
+    for line in projection.lines {
+      guard let known = heights[line] else { continue }
+      if liveRows[line] != nil || known.stamp == stamp(line) {
+        kept[line] = known
+      } else {
+        stale = true
+      }
+    }
+    heights = kept
+    return stale
+  }
+
+  private static func fit(_ row: UIView, width: CGFloat) -> CGFloat {
+    let height = row.systemLayoutSizeFitting(
+      CGSize(width: width, height: 0), withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
+    ).height
+    return min(max(1, ceil(height)), 100_000)
+  }
+
+  /// Reads what each typing or streaming row on screen needs now; true when one changed.
+  private func readLiveHeights() -> Bool {
+    let width = collection.bounds.width
+    guard width > 0 else { return false }
+    var changed = false
+    for (line, cell) in liveRows {
+      guard let row = cell.contentView.subviews.first else { continue }
+      let height = Self.fit(row, width: width)
+      if heights[line].map({ abs($0.height - height) > 0.5 }) ?? true { changed = true }
+      heights[line] = (stamp(line), height)
+    }
+    return changed
+  }
+
+  /// The first row on screen that is still in the list, and how far below the top of the screen it sits.
+  private func visibleAnchor() -> (line: ChatLine, y: CGFloat)? {
+    for indexPath in collection.indexPathsForVisibleItems.sorted() {
+      guard let line = dataSource.itemIdentifier(for: indexPath), lineIndex[line] != nil,
+        let frame = collection.layoutAttributesForItem(at: indexPath)?.frame
+      else { continue }
+      return (line, frame.minY - collection.contentOffset.y)
+    }
+    return nil
+  }
+
+  /// After the rows were laid out again: at the end if the reader follows it, else the row they were on
+  /// back where it was. The offset is assigned rather than scrolled to, which leaves a fling running.
+  private func hold(_ anchor: (line: ChatLine, y: CGFloat)?) {
+    if followsBottom {
+      followBottom()
+      return
+    }
+    if let anchor, let indexPath = dataSource.indexPath(for: anchor.line),
+      let frame = collection.layoutAttributesForItem(at: indexPath)?.frame
+    {
+      let target = frame.minY - anchor.y
+      if abs(target - collection.contentOffset.y) > 0.5 { collection.contentOffset.y = target }
+    }
+    clampOffset()
+  }
+
+  /// Heights changed: lays the rows out again without moving what the reader is looking at.
+  private func relayout() {
+    guard isViewLoaded, dataSource != nil else { return }
+    let anchor = followsBottom ? nil : visibleAnchor()
+    collection.collectionViewLayout.invalidateLayout()
+    collection.layoutIfNeeded()
+    hold(anchor)
+  }
 
   override func viewWillDisappear(_ animated: Bool) {
     super.viewWillDisappear(animated)
@@ -890,6 +1041,11 @@ final class ChatViewController: UIViewController {
       if let image = loader.cached(path) { return .image(image) }
       return .load { await loader.image(path) }
     }
+  }
+
+  /// Stand-ins that take a thumbnail's room, for measuring.
+  private static func blankImages(_ count: Int) -> [ImageViewerController.Source] {
+    (0..<count).map { _ in .image(UIImage()) }
   }
 
   private static func localImages(_ attachments: [OutgoingAttachment]) -> [ImageViewerController.Source] {
@@ -1044,19 +1200,91 @@ final class ChatViewController: UIViewController {
     present(picker, animated: true)
   }
 
-  private static func layout(background: UIColor) -> UICollectionViewLayout {
-    var list = UICollectionLayoutListConfiguration(appearance: .plain)
-    list.showsSeparators = false
-    list.backgroundColor = background
-    return UICollectionViewCompositionalLayout.list(using: list)
+  /// Full-width rows one under another, each at the height `sizeForItemAt` measured for it. No estimates:
+  /// a list that sizes rows as they appear moves the content whenever a guess turns out wrong.
+  private static func layout() -> UICollectionViewLayout {
+    let flow = UICollectionViewFlowLayout()
+    flow.minimumLineSpacing = 0
+    flow.minimumInteritemSpacing = 0
+    flow.estimatedItemSize = .zero
+    return flow
+  }
+
+  /// What an activity line shows.
+  private struct ActivityLook: Equatable {
+    var icon: Lucide
+    var text: String
+    var detail: String?
+    var running: Bool
+    var attention = false
+    var opens = true
+    var expanded = false
+  }
+
+  private func activityLook(_ line: ChatLine) -> ActivityLook? {
+    switch line {
+    case .run(let key):
+      guard let run = projection.runs[key] else { return nil }
+      let calls = run.calls
+      // A running run names what it is doing now; a settled one counts what it did.
+      let detail = run.running ? calls.last?.summary : nil
+      return ActivityLook(
+        icon: ToolCategory.icon(for: calls), text: ToolCategory.sentence(for: calls, live: run.running), detail: detail,
+        running: run.running, expanded: openRuns.contains(key))
+    case .thoughts(let key):
+      guard let group = projection.thoughts[key] else { return nil }
+      let text = group.live
+        ? String(localized: "chat.turnStatus.thinking", defaultValue: "Thinking")
+        : "Thought for " + Self.shortDuration(group.seconds ?? 1)
+      // While it thinks, its newest words stream beside it; settled, it folds to its time.
+      let latest = group.live ? group.items.last.flatMap(Self.latestThought) : nil
+      return ActivityLook(
+        icon: .brain, text: text, detail: latest, running: group.live, opens: !group.live,
+        expanded: openThoughts.contains(key))
+    case .prompt(let id):
+      guard let item = projection.items[id] else { return nil }
+      let waiting = ChatProjection.isWaiting(item)
+      let approval: Bool = { if case .approval = item.body { true } else { false } }()
+      var text: String
+      if waiting {
+        text = approval
+          ? String(localized: "orcaios.chat.awaitingApproval", defaultValue: "Waiting for your approval")
+          : String(localized: "orcaios.chat.awaitingAnswer", defaultValue: "Waiting for your answer")
+      } else {
+        text = Self.receipt(item)
+      }
+      return ActivityLook(icon: waiting ? .messageSquareMore : .check, text: text, detail: Self.promptTitle(item), running: false, attention: waiting, opens: waiting)
+    case .subagent(let itemId, let agentId):
+      guard let agent = subagent(itemId: itemId, agentId: agentId) else { return nil }
+      let detail = [ChatDockView.agentState(agent.state), agent.operation ?? agent.lastMessage]
+        .compactMap { $0 }.joined(separator: " · ")
+      return ActivityLook(icon: .bot, text: ChatDockView.name(agent), detail: detail, running: agent.state == "working")
+    case .agentStarted(let id):
+      guard let item = projection.items[id], case .agentStarted(let dispatch, let name, let task) = item.body else { return nil }
+      let worker = model.workers.first { $0.id == dispatch }
+      return ActivityLook(
+        icon: .workflow, text: name.isEmpty ? ChatDockView.unnamedAgent : name,
+        detail: worker.map { ChatDockView.agentState($0.displayState) + " · " + task } ?? task, running: worker?.isWorking == true)
+    case .agentMail(let id):
+      guard let item = projection.items[id], case .message(let message) = item.body else { return nil }
+      return ActivityLook(icon: .messageSquareText, text: Self.senderName(message), detail: message.agentMailText ?? message.text, running: false)
+    case .working:
+      return ActivityLook(icon: .circleDot, text: String(localized: "chat.turnStatus.working", defaultValue: "Working…"), running: true, opens: false)
+    default: return nil
+    }
   }
 
   private func configureDataSource() {
     let ground = transcriptGround
+    typealias Row = (
+      cell: UICollectionView.CellRegistration<UICollectionViewCell, ChatLine>, height: (ChatLine, CGFloat) -> CGFloat
+    )
+    /// `configure` also fills the copy that measures rows; `measuring` is true then, and it should only
+    /// set what the height depends on: nothing that loads, animates or remembers the row was shown.
     func registration<View: UIView>(
-      _ make: @escaping () -> View, configure: @escaping (View, ChatLine) -> Void
-    ) -> UICollectionView.CellRegistration<UICollectionViewListCell, ChatLine> {
-      UICollectionView.CellRegistration { cell, _, line in
+      _ make: @escaping () -> View, configure: @escaping (View, ChatLine, _ measuring: Bool) -> Void
+    ) -> Row {
+      let cell = UICollectionView.CellRegistration<UICollectionViewCell, ChatLine> { cell, _, line in
         let host: HostedRowView<View>
         if let existing = cell.contentView.subviews.first as? HostedRowView<View> {
           host = existing
@@ -1064,21 +1292,33 @@ final class ChatViewController: UIViewController {
           cell.contentView.subviews.forEach { $0.removeFromSuperview() }
           host = HostedRowView(make())
           cell.contentView.addSubview(host)
-          host.pin(to: cell.contentView)
+          host.fill(cell.contentView)
         }
-        configure(host.content, line)
+        configure(host.content, line, false)
         var background = UIBackgroundConfiguration.clear()
         background.backgroundColor = ground
         cell.backgroundConfiguration = background
       }
+      var sizing: View?
+      return (
+        cell,
+        { line, width in
+          let view = sizing ?? make()
+          sizing = view
+          configure(view, line, true)
+          return Self.fit(view, width: width)
+        }
+      )
     }
     let terminalReadOnly = model.isTerminalChat
-    let user = registration({ UserMessageView(allowsRewind: !terminalReadOnly) }) { [weak self] view, line in
+    let user = registration({ UserMessageView(allowsRewind: !terminalReadOnly) }) { [weak self] view, line, measuring in
       guard let self else { return }
       switch line {
       case .user(let id):
         if let item = self.projection.items[id], case .message(let message) = item.body {
-          view.show(text: message.text, images: self.imageSources(message.imagePaths), at: item.observedAt, sending: false)
+          // Measuring needs the thumbnails' room, not the pictures: nothing is read from the host for it.
+          let images = measuring ? Self.blankImages(message.imagePaths.count) : self.imageSources(message.imagePaths)
+          view.show(text: message.text, images: images, at: item.observedAt, sending: false)
           view.onRewind = { [weak self] in self?.rewind(to: item, text: message.text) }
           view.onOpenImage = { [weak self] index in self?.openImage(ownerId: id, index: index) }
         }
@@ -1090,17 +1330,17 @@ final class ChatViewController: UIViewController {
       default: break
       }
     }
-    let work = registration(WorkSummaryView.init) { [weak self] view, line in
+    let work = registration(WorkSummaryView.init) { [weak self] view, line, _ in
       guard let self, case .work(let key) = line, let summary = self.projection.work[key] else { return }
       view.show(seconds: summary.seconds, running: summary.running, expanded: self.expanded.contains(key))
     }
-    let workItem = registration(WorkItemView.init) { [weak self] view, line in
+    let workItem = registration(WorkItemView.init) { [weak self] view, line, _ in
       guard let self, case .workItem(let id) = line, let item = self.projection.items[id] else { return }
       view.show(item)
       let joins = self.threadJoins(line)
       view.connect(up: joins.up, down: joins.down)
     }
-    let answer = registration({ AnswerView(allowsFork: !terminalReadOnly) }) { [weak self] view, line in
+    let answer = registration({ AnswerView(allowsFork: !terminalReadOnly) }) { [weak self] view, line, measuring in
       guard let self, case .answer(let id) = line, let item = self.projection.items[id],
         case .message(let message) = item.body
       else { return }
@@ -1116,6 +1356,11 @@ final class ChatViewController: UIViewController {
             : quiet.words
         }
       }
+      if measuring {
+        view.measures = true
+        view.show(markdown: text, id: id, at: item.observedAt, streaming: streaming, width: self.collection.bounds.width)
+        return
+      }
       // A reply arriving now types out; one already read when the chat opened just shows.
       if !self.fadesNewLines { self.settledAnswers.insert(id) }
       view.reveals = !self.settledAnswers.contains(id)
@@ -1125,79 +1370,33 @@ final class ChatViewController: UIViewController {
       }
       view.show(markdown: text, id: id, at: item.observedAt, streaming: streaming, width: self.collection.bounds.width)
       if !streaming, !view.isRevealing { self.settledAnswers.insert(id) }
-      view.onHeightChange = { [weak self] in self?.answerGrew() }
+      view.onHeightChange = { [weak self] in self?.rowGrew() }
       view.onOpenURL = { [weak self] url in self?.open(url) }
       view.onFork = { [weak self] in self?.onFork?(id) }
       view.onScrollToTop = { [weak self] in self?.scrollToTop(line) }
       view.onOpenPath = { [weak self] path in self?.onOpenPath?(path) }
       if !terminalReadOnly { view.onQuote = { [weak self] text in self?.quote(text) } }
     }
-    let activity = registration(ActivityRowView.init) { [weak self] view, line in
+    let activity = registration(ActivityRowView.init) { [weak self] view, line, _ in
       guard let self else { return }
       let joins = self.threadJoins(line)
       view.connect(up: joins.up, down: joins.down)
-      switch line {
-      case .run(let key):
-        guard let run = self.projection.runs[key] else { return }
-        let calls = run.calls
-        // A running run names what it is doing now; a settled one counts what it did.
-        let detail = run.running ? calls.last?.summary : nil
-        view.show(
-          icon: ToolCategory.icon(for: calls), text: ToolCategory.sentence(for: calls, live: run.running), detail: detail,
-          running: run.running, expanded: self.openRuns.contains(key))
-      case .thoughts(let key):
-        guard let group = self.projection.thoughts[key] else { return }
-        let text = group.live
-          ? String(localized: "chat.turnStatus.thinking", defaultValue: "Thinking")
-          : "Thought for " + Self.shortDuration(group.seconds ?? 1)
-        // While it thinks, its newest words stream beside it; settled, it folds to its time.
-        let latest = group.live ? group.items.last.flatMap(Self.latestThought) : nil
-        view.show(
-          icon: .brain, text: text, detail: latest, running: group.live, opens: !group.live,
-          expanded: self.openThoughts.contains(key))
-      case .prompt(let id):
-        guard let item = self.projection.items[id] else { return }
-        let waiting = ChatProjection.isWaiting(item)
-        let approval: Bool = { if case .approval = item.body { true } else { false } }()
-        var text: String
-        if waiting {
-          text = approval
-            ? String(localized: "orcaios.chat.awaitingApproval", defaultValue: "Waiting for your approval")
-            : String(localized: "orcaios.chat.awaitingAnswer", defaultValue: "Waiting for your answer")
-        } else {
-          text = Self.receipt(item)
-        }
-        view.show(icon: waiting ? .messageSquareMore : .check, text: text, detail: Self.promptTitle(item), running: false, attention: waiting, opens: waiting)
-      case .subagent(let itemId, let agentId):
-        guard let agent = self.subagent(itemId: itemId, agentId: agentId) else { return }
-        let detail = [ChatDockView.agentState(agent.state), agent.operation ?? agent.lastMessage]
-          .compactMap { $0 }.joined(separator: " · ")
-        view.show(icon: .bot, text: ChatDockView.name(agent), detail: detail, running: agent.state == "working")
-      case .agentStarted(let id):
-        guard let item = self.projection.items[id], case .agentStarted(let dispatch, let name, let task) = item.body else { return }
-        let worker = self.model.workers.first { $0.id == dispatch }
-        view.show(
-          icon: .workflow, text: name.isEmpty ? ChatDockView.unnamedAgent : name,
-          detail: worker.map { ChatDockView.agentState($0.displayState) + " · " + task } ?? task, running: worker?.isWorking == true)
-      case .agentMail(let id):
-        guard let item = self.projection.items[id], case .message(let message) = item.body else { return }
-        view.show(icon: .messageSquareText, text: Self.senderName(message), detail: message.agentMailText ?? message.text, running: false)
-      case .working:
-        view.show(icon: .circleDot, text: String(localized: "chat.turnStatus.working", defaultValue: "Working…"), running: true, opens: false)
-      default: break
-      }
+      guard let look = self.activityLook(line) else { return }
+      view.show(
+        icon: look.icon, text: look.text, detail: look.detail, running: look.running, attention: look.attention,
+        opens: look.opens, expanded: look.expanded)
     }
-    let thoughtText = registration(ThoughtTextView.init) { [weak self] view, line in
+    let thoughtText = registration(ThoughtTextView.init) { [weak self] view, line, measuring in
       guard let self, case .thoughtText(let id) = line, let item = self.projection.items[id], case .message(let message) = item.body else { return }
-      view.show(message.text, id: id, streaming: message.isStreaming)
-      view.onHeightChange = { [weak self] in self?.answerGrew() }
+      view.show(message.text, id: id, streaming: message.isStreaming && !measuring)
+      view.onHeightChange = { [weak self] in self?.rowGrew() }
     }
-    let files = registration(ChangedFilesView.init) { [weak self] view, line in
+    let files = registration(ChangedFilesView.init) { [weak self] view, line, _ in
       guard let self, case .files(let key) = line, let list = self.projection.files[key] else { return }
       view.show(list)
       view.onOpen = { [weak self] file in self?.present(PatchSheetController.sheet(file), animated: true) }
     }
-    let call = registration(ToolCallView.init) { [weak self] view, line in
+    let call = registration(ToolCallView.init) { [weak self] view, line, _ in
       guard let self, case .call(let id) = line, let item = self.projection.items[id], case .toolCall(let call) = item.body
       else { return }
       view.show(call, open: self.openCalls.contains(id))
@@ -1215,9 +1414,9 @@ final class ChatViewController: UIViewController {
           }, animated: true)
       }
     }
-    let viewed = registration(ViewedImagesView.init) { [weak self] view, line in
+    let viewed = registration(ViewedImagesView.init) { [weak self] view, line, measuring in
       guard let self, case .viewedImages(let key) = line, let paths = self.projection.viewedImages[key] else { return }
-      let sources = self.imageSources(paths)
+      let sources = measuring ? Self.blankImages(paths.count) : self.imageSources(paths)
       view.stack.show(sources)
       view.stack.onOpen = { [weak self] index in
         self?.present(ImageViewerController(sources: sources, index: index), animated: true)
@@ -1225,23 +1424,26 @@ final class ChatViewController: UIViewController {
       let joins = self.threadJoins(line)
       view.connect(up: joins.up, down: joins.down)
     }
-    let notice = registration(NoticeDividerView.init) { view, _ in
+    let notice = registration(NoticeDividerView.init) { view, _, _ in
       view.show(String(localized: "chat.notice.botCreated", defaultValue: "Bot created"))
     }
-    dataSource = UICollectionViewDiffableDataSource(collectionView: collection) { collection, indexPath, line in
+    func row(_ line: ChatLine) -> Row {
       switch line {
-      case .notice: collection.dequeueConfiguredReusableCell(using: notice, for: indexPath, item: line)
-      case .user, .pending: collection.dequeueConfiguredReusableCell(using: user, for: indexPath, item: line)
-      case .work: collection.dequeueConfiguredReusableCell(using: work, for: indexPath, item: line)
-      case .workItem: collection.dequeueConfiguredReusableCell(using: workItem, for: indexPath, item: line)
-      case .answer: collection.dequeueConfiguredReusableCell(using: answer, for: indexPath, item: line)
-      case .run, .thoughts, .prompt, .subagent, .agentStarted, .agentMail, .working:
-        collection.dequeueConfiguredReusableCell(using: activity, for: indexPath, item: line)
-      case .thoughtText: collection.dequeueConfiguredReusableCell(using: thoughtText, for: indexPath, item: line)
-      case .call: collection.dequeueConfiguredReusableCell(using: call, for: indexPath, item: line)
-      case .viewedImages: collection.dequeueConfiguredReusableCell(using: viewed, for: indexPath, item: line)
-      case .files: collection.dequeueConfiguredReusableCell(using: files, for: indexPath, item: line)
+      case .notice: notice
+      case .user, .pending: user
+      case .work: work
+      case .workItem: workItem
+      case .answer: answer
+      case .run, .thoughts, .prompt, .subagent, .agentStarted, .agentMail, .working: activity
+      case .thoughtText: thoughtText
+      case .call: call
+      case .viewedImages: viewed
+      case .files: files
       }
+    }
+    measureRow = { line, width in row(line).height(line, width) }
+    dataSource = UICollectionViewDiffableDataSource(collectionView: collection) { collection, indexPath, line in
+      collection.dequeueConfiguredReusableCell(using: row(line).cell, for: indexPath, item: line)
     }
   }
 
@@ -1301,9 +1503,15 @@ final class ChatViewController: UIViewController {
     }
   }
 
+  private var bottomOffset: CGFloat {
+    max(
+      -collection.adjustedContentInset.top,
+      collection.contentSize.height + collection.adjustedContentInset.bottom - collection.bounds.height)
+  }
+
   private func scrollToBottom(animated: Bool) {
+    stopFollowing()
     if animated {
-      // A glide for the button; the settling pass below then lands exactly on the end.
       UIView.animate(withDuration: 0.3) { self.settleAtBottom() }
     } else {
       settleAtBottom()
@@ -1311,18 +1519,50 @@ final class ChatViewController: UIViewController {
   }
 
   private func settleAtBottom() {
-    // Rows size themselves as they come on screen, so the content grows while it scrolls there: settle it
-    // a few passes until the end stops moving.
-    var previous: CGFloat = -1
-    for _ in 0..<4 {
-      collection.layoutIfNeeded()
-      let bottom = collection.contentSize.height + collection.adjustedContentInset.bottom - collection.bounds.height
-      let target = max(-collection.adjustedContentInset.top, bottom)
-      guard abs(target - previous) > 0.5 else { break }
-      previous = target
-      collection.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-    }
+    collection.layoutIfNeeded()
+    let target = bottomOffset
+    if abs(target - collection.contentOffset.y) > 0.5 { collection.contentOffset.y = target }
   }
+
+  /// The end moved while the reader follows it. Words arriving a line at a time are glided to, a frame at a
+  /// time, so the text rises instead of stepping; anything bigger, or the list getting shorter, lands at once.
+  private func followBottom() {
+    collection.layoutIfNeeded()
+    let gap = bottomOffset - collection.contentOffset.y
+    guard fadesNewLines, view.window != nil, !UIAccessibility.isReduceMotionEnabled,
+      gap > 0.5, gap < collection.bounds.height * 0.6
+    else {
+      scrollToBottom(animated: false)
+      return
+    }
+    guard followLink == nil else { return }
+    let link = CADisplayLink(target: self, selector: #selector(followStep))
+    followTime = CACurrentMediaTime()
+    link.add(to: .main, forMode: .common)
+    followLink = link
+  }
+
+  @objc private func followStep(_ link: CADisplayLink) {
+    let elapsed = min(1.0 / 30, max(0, link.targetTimestamp - followTime))
+    followTime = link.targetTimestamp
+    guard followsBottom, !collection.isDragging, !collection.isDecelerating else { return stopFollowing() }
+    let gap = bottomOffset - collection.contentOffset.y
+    // Closes most of the distance in a few frames, at least a pixel a frame.
+    let step = max(gap * (1 - exp(-elapsed / 0.06)), 1 / traitCollection.displayScale)
+    guard gap > 0.5, step < gap else {
+      collection.contentOffset.y = bottomOffset
+      return stopFollowing()
+    }
+    collection.contentOffset.y += step
+  }
+
+  private func stopFollowing() {
+    followLink?.invalidate()
+    followLink = nil
+  }
+
+  private var followLink: CADisplayLink?
+  private var followTime: CFTimeInterval = 0
 
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
@@ -1445,6 +1685,13 @@ final class ChatViewController: UIViewController {
 
   func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
     guard let line = dataSource.itemIdentifier(for: indexPath) else { return }
+    switch line {
+    case .answer, .thoughtText:
+      liveRows[line] = cell
+      // Typing out from nothing, it needs less than the whole reply it was measured with.
+      if !isSettled(line) { rowGrew() }
+    default: break
+    }
     let new = shownLines.insert(line).inserted
     guard new, fadesNewLines else {
       // A reused cell may carry a fade cut short.
@@ -1461,10 +1708,28 @@ final class ChatViewController: UIViewController {
     }
   }
 
-  private var distanceFromBottom: CGFloat {
-    collection.contentSize.height + collection.adjustedContentInset.bottom - collection.bounds.height
-      - collection.contentOffset.y
+  func collectionView(_ collectionView: UICollectionView, didEndDisplaying cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
+    guard let line = liveRows.first(where: { $0.value === cell })?.key else { return }
+    liveRows[line] = nil
+    // Off screen it stops typing: back in view it shows whole, at the height the whole of it measures.
+    if !isSettled(line) {
+      heights[line] = nil
+      if case .answer(let id) = line { settledAnswers.insert(id) }
+      rowGrew(relayout: true)
+    }
   }
+
+  /// Whether a row that can type out or stream shows all its words, at rest.
+  private func isSettled(_ line: ChatLine) -> Bool {
+    switch line {
+    case .answer(let id): settledAnswers.contains(id) && projection.finalAnswers.contains(id)
+    case .thoughtText(let id):
+      if let item = projection.items[id], case .message(let message) = item.body { !message.isStreaming } else { true }
+    default: true
+    }
+  }
+
+  private var distanceFromBottom: CGFloat { bottomOffset - collection.contentOffset.y }
 
   private func updateToBottomButton() {
     let show = !followsBottom && distanceFromBottom > 80
@@ -1473,9 +1738,21 @@ final class ChatViewController: UIViewController {
   }
 }
 
-extension ChatViewController: UICollectionViewDelegate {
+extension ChatViewController: UICollectionViewDelegateFlowLayout {
+  func collectionView(
+    _ collectionView: UICollectionView, layout collectionViewLayout: UICollectionViewLayout, sizeForItemAt indexPath: IndexPath
+  ) -> CGSize {
+    let width = collectionView.bounds.width
+    guard width > 0, let line = dataSource.itemIdentifier(for: indexPath) else { return CGSize(width: max(width, 1), height: 1) }
+    if let known = heights[line] { return CGSize(width: width, height: known.height) }
+    let height = measureRow(line, width)
+    heights[line] = (stamp(line), height)
+    return CGSize(width: width, height: height)
+  }
+
   func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
     followsBottom = false
+    stopFollowing()
   }
 
   func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1487,45 +1764,24 @@ extension ChatViewController: UICollectionViewDelegate {
   /// the rows are in place before the reader gets there; it keeps reading while they are still near.
   private func loadOlderNearTop(force: Bool = false) {
     let ahead = max(1600, collection.bounds.height * 3)
-    guard model.transcript.hasOlder, !model.isLoadingOlder, olderAnchor == nil,
-      force || collection.contentOffset.y + collection.adjustedContentInset.top < ahead,
-      let first = collection.indexPathsForVisibleItems.min(),
-      let line = dataSource.itemIdentifier(for: first),
-      let frame = collection.layoutAttributesForItem(at: first)?.frame
+    guard model.transcript.hasOlder, !model.isLoadingOlder, !olderPending,
+      force || collection.contentOffset.y + collection.adjustedContentInset.top < ahead
     else { return }
-    olderAnchor = (line, frame.minY - collection.contentOffset.y)
+    olderPending = true
     let model = model
     Task { [weak self] in
       await model.loadOlder()
       // Nothing came: let the next scroll ask again.
       try? await Task.sleep(for: .milliseconds(300))
-      if self?.olderAnchor?.line == line { self?.olderAnchor = nil }
-    }
-  }
-
-  /// Rows read in above stay out of the way: the row that was on screen stays where it was.
-  private func keepOlderAnchor() {
-    guard let anchor = olderAnchor, let indexPath = dataSource.indexPath(for: anchor.line) else { return }
-    collection.layoutIfNeeded()
-    guard let frame = collection.layoutAttributesForItem(at: indexPath)?.frame else { return }
-    let target = frame.minY - anchor.y
-    if abs(target - collection.contentOffset.y) > 0.5 {
-      collection.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-      olderAnchor = nil
-      // Still near the top: the next page now, not when the reader hits the edge.
-      DispatchQueue.main.async { [weak self] in self?.loadOlderNearTop() }
+      self?.olderPending = false
     }
   }
 
   /// The transcript got shorter under a reader scrolled past its new end (a fresh snapshot, rows folding):
   /// back to the end, rather than a screen of nothing.
   private func clampOffset() {
-    let end = max(
-      -collection.adjustedContentInset.top,
-      collection.contentSize.height + collection.adjustedContentInset.bottom - collection.bounds.height)
-    if collection.contentOffset.y > end + 1 {
-      collection.setContentOffset(CGPoint(x: 0, y: end), animated: false)
-    }
+    let end = bottomOffset
+    if collection.contentOffset.y > end + 1 { collection.contentOffset.y = end }
   }
 
   func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
@@ -1574,10 +1830,12 @@ extension ChatViewController: UICollectionViewDelegate {
       followsBottom = false
       UISelectionFeedbackGenerator().selectionChanged()
       if openCalls.contains(id) { openCalls.remove(id) } else { openCalls.insert(id) }
-      // The row keeps its identity, so it has to be redrawn to open.
+      // The row keeps its identity, so it has to be redrawn to open, and measured again.
+      heights[.call(id: id)] = nil
       var snapshot = dataSource.snapshot()
       snapshot.reconfigureItems([.call(id: id)])
       dataSource.apply(snapshot, animatingDifferences: true)
+      collection.performBatchUpdates(nil)
     case .prompt(let id):
       if let item = projection.items[id] { presentPrompt(item) }
     case .subagent(let itemId, let agentId):
@@ -1604,6 +1862,20 @@ private final class HostedRowView<Content: UIView>: UIView {
     content.translatesAutoresizingMaskIntoConstraints = false
     addSubview(content)
     content.pin(to: self)
+  }
+
+  /// Fills a cell whose height the list has already decided. The bottom gives way rather than break when a
+  /// row is, for a frame, between two heights.
+  func fill(_ container: UIView) {
+    translatesAutoresizingMaskIntoConstraints = false
+    let bottom = bottomAnchor.constraint(equalTo: container.bottomAnchor)
+    bottom.priority = UILayoutPriority(999)
+    NSLayoutConstraint.activate([
+      topAnchor.constraint(equalTo: container.topAnchor),
+      leadingAnchor.constraint(equalTo: container.leadingAnchor),
+      trailingAnchor.constraint(equalTo: container.trailingAnchor),
+      bottom,
+    ])
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
