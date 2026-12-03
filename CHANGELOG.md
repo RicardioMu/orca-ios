@@ -5,6 +5,21 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-03
+
+### Changed
+
+- The two-line Picture in Picture is now the mini status bar: its rows move and rotate more smoothly, a
+  single agent's row grows into two as it has more to show, and the skip and pause controls step through
+  agents by hand.
+
+### Fixed
+
+- The chat jumped up and down while a long reply streamed in, and sometimes on a fast scroll up. Rows are
+  measured before they show, and what you are reading stays in place when something above it changes.
+- Following a reply as it arrives glides to each new line instead of stepping.
+- Titles kept the old appearance's colors after switching between light and dark.
+
 ## [0.1.4] - 2026-11-25
 
 ### Added
