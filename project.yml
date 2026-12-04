@@ -47,7 +47,8 @@ targets:
     info:
       path: App/Info.plist
       properties:
-        CFBundleDisplayName: Orca
+        CFBundleDisplayName: Orca iOS
+        CFBundleName: Orca iOS
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleLocalizations: [en, zh-Hans, zh-Hant]
@@ -119,7 +120,7 @@ targets:
     info:
       path: Widgets/Info.plist
       properties:
-        CFBundleDisplayName: Orca
+        CFBundleDisplayName: Orca iOS
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
