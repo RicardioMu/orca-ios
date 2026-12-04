@@ -135,6 +135,16 @@ public final class TerminalSessionModel {
     }
   }
 
+  /// Asks again for the grid already requested. A terminal the desktop sized (a new tab, one it took back)
+  /// answers a subscribe with its own grid; this is the phone asking for the screen it is shown on.
+  public func reassertViewport() {
+    resizeTask?.cancel()
+    resizeTask = Task { [weak self] in
+      guard let self, let subscriptionId = self.subscriptionId else { return }
+      await self.api.updateTerminalViewport(handle: self.handle, subscriptionId: subscriptionId, cols: self.cols, rows: self.rows)
+    }
+  }
+
   /// Keystrokes and pastes, escape sequences included. Sends are chained so they reach the PTY in typed order.
   public func send(_ text: String, isQueryReply: Bool = false) {
     // Input is never queued across a dropped stream: stale keystrokes landing later would be worse than losing them.

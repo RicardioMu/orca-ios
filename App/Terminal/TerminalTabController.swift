@@ -1,13 +1,17 @@
+import Combine
 import GhosttyTerminal
 import OrcaCore
-import PhotosUI
+import SwiftUI
 import UIKit
 
-/// One terminal tab. Ghostty draws and handles touch, keyboard and IME; the host owns the PTY.
-/// The emulator's grid is always the host PTY's grid: the phone asks for what fits, and frames the view
-/// to whatever the host confirms. The keyboard never resizes the PTY; the screen slides up instead.
+/// One terminal tab, as iGhostVT presents a terminal: the surface fills the tab down to the keyboard, a tap
+/// raises or lowers the keyboard, and the keys a phone lacks ride on the keyboard's own bar. Ghostty draws
+/// and handles touch, keyboard and IME; the host owns the PTY.
+/// The emulator's grid is always the host PTY's grid: the phone asks for what fits above the keyboard, and
+/// frames the view to whatever the host confirms.
 final class TerminalTabController: UIViewController, WorkspaceContent, TerminalSurfaceGridResizeDelegate,
-  TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceClipboardConfirmationDelegate
+  TerminalSurfaceOpenURLHandlingDelegate, TerminalSurfaceClipboardConfirmationDelegate, TerminalSurfaceSearchDelegate,
+  TerminalSurfaceLifecycleDelegate
 {
   private let api: HostAPI
   private let handle: String
@@ -15,8 +19,14 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
   private var model: TerminalSessionModel?
 
   private let container = UIView()
-  private let terminal = OrcaTerminalView(frame: .zero)
+  private let terminal = LockableTerminalView(frame: .zero)
   private let ghostty: GhosttyTerminal.TerminalController
+  /// iGhostVT's Find works through the library's state object; this controller stays the surface's delegate
+  /// and passes on what the state needs to hear.
+  private let state: TerminalViewState
+  private let search: TerminalSearch
+  private lazy var findHost = UIHostingController(rootView: FindDock(search: search, placement: .inset(keyboardOverlap: 0)))
+  private var watches: Set<AnyCancellable> = []
   /// The surface holds the session unretained, so this controller keeps it alive for the view's lifetime.
   private var session: InMemoryTerminalSession!
   private let statusPill = GlassSurface(interactive: false, visible: false)
@@ -30,6 +40,8 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
   private var scale: CGFloat { view.window?.screen.nativeScale ?? traitCollection.displayScale }
   /// The grid the host last confirmed.
   private var hostGrid: (cols: Int, rows: Int)?
+  /// Whether this tab has asked the host, past its first answer, for the phone's grid.
+  private var claimedGrid = false
   /// The grid the engine has applied, as its IO thread reported it.
   private var appliedGrid: (cols: Int, rows: Int)?
   /// A snapshot waits until the engine has the host's grid, or it would be parsed at the old width and reflowed.
@@ -37,8 +49,6 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
   private var heldOutput: [[UInt8]] = []
   private var snapshotDeadline: Task<Void, Never>?
   private var refit: Task<Void, Never>?
-  private var keyboardVisible = false
-  private var fullHeight: CGFloat = 0
   private var observers: [NSObjectProtocol] = []
   #if DEBUG
     private var debugTyped = false
@@ -47,11 +57,8 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
   /// The desktop's palette for this terminal, so its background also paints the area around the grid.
   private let colors: [String: String]?
 
-  private let matchesTranscript: Bool
-
-  init(api: HostAPI, handle: String, sendsQueryReplies: Bool, colors: [String: String]? = nil, matchesTranscript: Bool = false) {
+  init(api: HostAPI, handle: String, sendsQueryReplies: Bool, colors: [String: String]? = nil) {
     self.colors = colors
-    self.matchesTranscript = matchesTranscript
     self.api = api
     self.handle = handle
     self.sendsQueryReplies = sendsQueryReplies
@@ -59,6 +66,8 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
     ghostty = GhosttyTerminal.TerminalController(
       configSource: .none, theme: TerminalAppearance.theme(colors: colors),
       terminalConfiguration: TerminalAppearance.configuration(fontSize: fontSize, colors: colors))
+    state = TerminalViewState(controller: ghostty)
+    search = TerminalSearch(terminal: state)
     super.init(nibName: nil, bundle: nil)
     session = InMemoryTerminalSession(
       write: { [weak self] data in
@@ -71,9 +80,22 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
     terminal.delegate = self
     terminal.controller = ghostty
     terminal.configuration = TerminalSurfaceOptions(backend: .inMemory(session), fontSize: fontSize)
-    // iGhostVT's bar, less Paste: the bar's own Paste key cannot be routed through the upload of images.
-    terminal.inputAccessoryItems = TerminalInputAccessoryItem.defaultItems.filter { $0 != .paste }
-    terminal.onPaste = { [weak self] in self?.pasteFromPasteboard() ?? false }
+    // The bar is the reader's own arrangement (Settings › Terminal › Accessory Keys), and follows it live.
+    KeyboardBarStore.shared.$entries
+      .sink { [weak self] entries in self?.terminal.inputAccessoryItems = entries.map(\.key.accessoryItem) }
+      .store(in: &watches)
+    // The shell is on the host: a pasted or dropped picture goes there first, and its path there is typed.
+    terminal.uploadDroppedFiles = { [weak self] files in await self?.upload(files) ?? files.map { _ in nil } }
+    terminal.awaitConnection = { [weak self] in self?.model?.phase == .live }
+    terminal.terminalColumns = { [weak self] in self?.hostGrid?.cols }
+    terminal.onFind = { [weak self] needle in self?.search.present(needle: needle) }
+    search.view = terminal
+    search.isAvailable = { [weak self] in self?.model?.phase == .live }
+    search.dismissals
+      .sink { [weak self] terminalTakesFocus in
+        if terminalTakesFocus { _ = self?.terminal.becomeFirstResponder() }
+      }
+      .store(in: &watches)
   }
 
   /// The terminal's visible rows for picture in picture, trailing blank rows dropped.
@@ -102,32 +124,27 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
     terminal.backgroundColor = .clear
     terminal.isOpaque = false
     container.addSubview(terminal)
+    // Find sits between the terminal and the keyboard, and takes no room while it is closed.
+    addChild(findHost)
+    findHost.sizingOptions = .intrinsicContentSize
+    findHost.safeAreaRegions = []
+    findHost.view.backgroundColor = .clear
+    findHost.view.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(findHost.view)
+    findHost.didMove(toParent: self)
     NSLayoutConstraint.activate([
       container.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
       container.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
       container.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-      container.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor),
+      // The terminal's bottom edge follows the keyboard, and the grid with it.
+      container.bottomAnchor.constraint(equalTo: findHost.view.topAnchor),
+      findHost.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      findHost.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+      findHost.view.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
     ])
     buildStatusViews()
-    buildDock()
 
     let center = NotificationCenter.default
-    observers.append(center.addObserver(forName: UIResponder.keyboardWillShowNotification, object: nil, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated { self?.keyboardChanged(visible: true) }
-    })
-    // A hardware keyboard shows only the key bar, which may arrive as a frame change rather than a show.
-    observers.append(center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) {
-      [weak self] note in
-      let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
-      MainActor.assumeIsolated {
-        guard let self, let screen = self.view.window?.screen else { return }
-        let visible = end.height > 0 && end.minY < screen.bounds.height
-        if visible != self.keyboardVisible { self.keyboardChanged(visible: visible) }
-      }
-    })
-    observers.append(center.addObserver(forName: UIResponder.keyboardDidHideNotification, object: nil, queue: .main) { [weak self] _ in
-      MainActor.assumeIsolated { self?.keyboardChanged(visible: false) }
-    })
     // A screen that sat in the background is not trusted: a fresh subscription brings a fresh snapshot.
     observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
       MainActor.assumeIsolated { self?.restart() }
@@ -137,7 +154,6 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
   private func updateBackground() {
     let ground = TerminalAppearance.background(for: traitCollection, colors: colors)
     view.backgroundColor = ground
-    if matchesTranscript { dock.backgroundColor = ground }
   }
 
   deinit {
@@ -148,9 +164,6 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
-    if !keyboardVisible {
-      fullHeight = container.bounds.height
-    }
     // Until the host has answered, the view fills the container so the surface can report its cells.
     if hostGrid == nil, terminal.bounds.size != container.bounds.size {
       terminal.frame = container.bounds
@@ -162,11 +175,13 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     terminal.setSurfaceVisible(true)
+    search.setSurfaceActive(true)
   }
 
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
     terminal.setSurfaceVisible(false)
+    search.setSurfaceActive(false)
   }
 
   func close() {
@@ -190,9 +205,16 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
       self?.output(bytes)
     }
     model.onHostSize = { [weak self] cols, rows in
-      self?.hostGrid = (cols, rows)
-      self?.layoutTerminal()
-      self?.replayIfReady()
+      guard let self else { return }
+      self.hostGrid = (cols, rows)
+      self.layoutTerminal()
+      self.replayIfReady()
+      // Opened on the phone, the terminal is fitted to the phone: once, so a desktop that takes its size
+      // back afterwards keeps it.
+      if !self.claimedGrid, let wanted = self.requestedGrid(), wanted != (cols, rows) {
+        self.claimedGrid = true
+        self.model?.reassertViewport()
+      }
     }
     model.onPhase = { [weak self] phase in
       self?.show(phase)
@@ -273,8 +295,7 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
         model?.send(text, isQueryReply: true)
       }
     } else {
-      // A modifier armed on the key row applies to the key typed next.
-      model?.send(dock.apply(text))
+      model?.send(text)
     }
   }
 
@@ -299,15 +320,13 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
     }
   }
 
-  /// The grid the visible area can hold. While the keyboard is up the height is not trusted: the keyboard
-  /// must not resize the PTY, so the last full-height answer stands.
+  /// The grid the visible area can hold: what is above the keyboard while it is up.
   private func requestedGrid() -> (cols: Int, rows: Int)? {
-    guard cellPixels.width > 0, container.bounds.width > 0 else {
+    guard cellPixels.width > 0, container.bounds.width > 0, container.bounds.height > 0 else {
       return nil
     }
-    let height = keyboardVisible ? fullHeight : container.bounds.height
     return TerminalInput.grid(
-      width: Double(container.bounds.width * scale), height: Double(height * scale),
+      width: Double(container.bounds.width * scale), height: Double(container.bounds.height * scale),
       cellWidth: Double(cellPixels.width), cellHeight: Double(cellPixels.height))
   }
 
@@ -348,7 +367,8 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
     liftForKeyboard()
   }
 
-  /// With the keyboard up, slides the screen so the cursor's row stays in view.
+  /// Until the host has resized to what is left above the keyboard (or when it keeps the desktop's taller
+  /// grid), slides the screen so the cursor's row stays in view.
   private func liftForKeyboard() {
     let visible = container.bounds.height
     let factor = terminal.transform.a
@@ -363,104 +383,38 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
     }
   }
 
-  private let dock = TerminalDock()
-  private var aboveDock: NSLayoutConstraint?
+  // MARK: Uploads
 
-  /// The resting key row and Live input field, under the terminal while the keyboard is down.
-  private func buildDock() {
-    view.addSubview(dock)
-    let aboveDock = container.bottomAnchor.constraint(equalTo: dock.topAnchor)
-    aboveDock.priority = .defaultHigh
-    self.aboveDock = aboveDock
-    let onKeyboard = container.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor)
-    onKeyboard.priority = .defaultLow
-    NSLayoutConstraint.activate([
-      onKeyboard,
-      dock.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      dock.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      dock.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-      aboveDock,
-    ])
-    dock.onKey = { [weak self] text in self?.model?.send(text) }
-    // Text goes through Ghostty so a shell sees it bracketed; an image is uploaded and its host path typed.
-    dock.onPasteText = { [weak self] text in self?.terminal.pasteWithProtection(text: text) }
-    dock.onPasteImage = { [weak self] data in
-      guard let self, let image = UIImage(data: data) else { return }
-      self.uploadAndType(image)
-    }
-    dock.onDictated = { [weak self] text in self?.terminal.pasteWithProtection(text: text) }
-    dock.onError = { message in Toast.shared.show(message, kind: .error) }
-    dock.onImage = { [weak self] in self?.pickImage() }
-    dock.onShowKeyboard = { [weak self] in
-      guard let self, self.terminal.becomeFirstResponder() else { return }
-      self.keyboardChanged(visible: true)
-    }
-  }
-
-  private func keyboardChanged(visible: Bool) {
-    dock.isHidden = visible
-    aboveDock?.isActive = !visible
-    keyboardVisible = visible
-    view.layoutIfNeeded()
-    liftForKeyboard()
-  }
-
-  // MARK: Paste
-
-  /// Images go to the host first and their host path is typed. Text is left to Ghostty, which brackets it.
-  private func pasteFromPasteboard() -> Bool {
-    let pasteboard = UIPasteboard.general
-    guard pasteboard.hasImages, !pasteboard.hasStrings, !pasteboard.hasURLs, let image = pasteboard.image else {
-      return false
-    }
-    uploadAndType(image)
-    return true
-  }
-
-  /// The dock's image button: a photo from the library, uploaded and typed as its host path.
-  private func pickImage() {
-    var configuration = PHPickerConfiguration()
-    configuration.filter = .images
-    configuration.selectionLimit = 1
-    let picker = PHPickerViewController(configuration: configuration)
-    picker.delegate = self
-    present(picker, animated: true)
-  }
-
-  /// Uploads an image to the host and types its path, escaped for the shell.
-  private func uploadAndType(_ image: UIImage) {
-    guard let data = image.pngData(), let attachment = AttachmentIntake.image(data, name: "image.png") else {
-      return
-    }
+  /// Copies pasted or dropped files to the host and answers with where each landed there, nil for one that
+  /// did not get there. The host takes pictures for a terminal; other files are left out.
+  private func upload(_ files: [URL]) async -> [String?] {
     showStatus(L("Uploading image…"), spinning: true)
-    let api = api
-    Task { [weak self] in
-      do {
-        let path = try await api.uploadImage(attachment.data, fileName: attachment.name, connectionId: nil)
-        guard let self else {
-          return
-        }
-        self.hideStatus()
-        self.terminal.pasteWithProtection(text: Self.shellEscaped(path) + " ")
-      } catch {
-        self?.hideStatus()
-        Toast.shared.show(L("The image could not be uploaded"), kind: .error)
+    defer { hideStatus() }
+    var paths: [String?] = []
+    for file in files {
+      guard let data = try? Data(contentsOf: file), UIImage(data: data) != nil,
+        let attachment = AttachmentIntake.image(data, name: file.lastPathComponent),
+        let path = try? await api.uploadImage(attachment.data, fileName: attachment.name, connectionId: nil)
+      else {
+        paths.append(nil)
+        continue
       }
+      paths.append(path)
     }
+    if paths.contains(where: { $0 == nil }) {
+      Toast.shared.show(L("The image could not be uploaded"), kind: .error)
+    }
+    return paths
   }
 
-  /// A path as a shell reads it, each sensitive character behind a backslash (Ghostty's own rule).
-  static func shellEscaped(_ path: String) -> String {
-    let sensitive: Set<Character> = [
-      "\\", " ", "(", ")", "[", "]", "{", "}", "<", ">", "\"", "'", "`", "!", "#", "$", "&", ";", "|", "*", "?", "\t",
-    ]
-    return path.reduce(into: "") { out, character in
-      if sensitive.contains(character) {
-        out.append("\\")
-      }
-      out.append(character)
-    }
-  }
+  // MARK: Find
+
+  func terminalDidAttachSurface(_ surface: TerminalSurface) { state.terminalDidAttachSurface(surface) }
+  func terminalDidDetachSurface() { state.terminalDidDetachSurface() }
+  func terminalDidStartSearch(needle: String?) { state.terminalDidStartSearch(needle: needle) }
+  func terminalDidEndSearch() { state.terminalDidEndSearch() }
+  func terminalDidUpdateSearchTotal(_ total: Int?) { state.terminalDidUpdateSearchTotal(total) }
+  func terminalDidUpdateSearchSelected(_ selected: Int?) { state.terminalDidUpdateSearchSelected(selected) }
 
   // MARK: Links and clipboard
 
@@ -592,16 +546,5 @@ final class TerminalTabController: UIViewController, WorkspaceContent, TerminalS
 
   private func hideStatus() {
     statusPill.setVisible(false, animated: true)
-  }
-}
-
-extension TerminalTabController: PHPickerViewControllerDelegate {
-  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
-    picker.dismiss(animated: true)
-    guard let provider = results.first?.itemProvider, provider.canLoadObject(ofClass: UIImage.self) else { return }
-    provider.loadObject(ofClass: UIImage.self) { [weak self] object, _ in
-      guard let image = object as? UIImage else { return }
-      DispatchQueue.main.async { self?.uploadAndType(image) }
-    }
   }
 }

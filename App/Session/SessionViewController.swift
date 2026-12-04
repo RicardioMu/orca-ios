@@ -381,7 +381,7 @@ final class SessionViewController: UIViewController {
         next = TerminalTabController(
           api: session.api, handle: handle,
           sendsQueryReplies: session.status?.supports(HostCapability.terminalQueryReply) ?? false,
-          colors: tab?.terminalColors, matchesTranscript: matchTerminal)
+          colors: tab?.terminalColors)
       }
     case .markdown(let path), .file(let path, _):
       // A note or file tab reads as its preview: Markdown rendered, code highlighted.

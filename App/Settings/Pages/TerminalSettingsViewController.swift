@@ -1,4 +1,5 @@
 import OrcaCore
+import SwiftUI
 import UIKit
 
 /// Settings › Terminal (app/terminal-settings.tsx): the phone's terminal font, and per desktop whether a
@@ -84,6 +85,12 @@ final class TerminalSettingsViewController: SettingsPageViewController {
               self?.rebuild()
             }),
         ]),
+      Section(rows: [
+        // iGhostVT's editor for the bar above the keyboard.
+        .value(title: String(localized: "Accessory Keys"), navigates: true) { [weak self] in
+          self?.navigationController?.pushViewController(UIHostingController(rootView: KeyboardBarSettingsView()), animated: true)
+        }
+      ]),
       Section(
         header: String(localized: "app.terminalSettings.leaveAppHeading", defaultValue: "WHEN YOU LEAVE THE APP"),
         footer: String(

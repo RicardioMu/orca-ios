@@ -29,6 +29,7 @@ This app follows its upstream, Orca:
 | --- | --- | --- |
 | [Orca](https://github.com/stablyai/orca) | MIT | Interface copy, translations, design, agent icons, protocol |
 | [Ghostty](https://github.com/ghostty-org/ghostty) via [libghostty-spm](https://github.com/Lakr233/libghostty-spm) | MIT | Terminal |
+| [iGhostVT](https://github.com/owngoal-dev/iGhostVT) | MIT | Terminal view, accessory keys and their editor, Find, drop and paste of files (`App/Terminal/GhostVT`) |
 | [MarkdownView](https://github.com/Lakr233/MarkdownView) | MIT | Chat and file Markdown |
 | [Litext](https://github.com/Lakr233/Litext) | MIT | Text layout (via MarkdownView) |
 | [SwiftMath](https://github.com/mgriebling/SwiftMath) | MIT | Math in Markdown (via MarkdownView) |

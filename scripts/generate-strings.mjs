@@ -91,7 +91,13 @@ for (const key of [...baseKeys].sort()) {
   strings[key] = { extractionState: 'manual', localizations }
 }
 
+// The terminal's strings, keyed by their English text as iGhostVT's own catalog keys them
+// (scripts/strings-terminal.json, already in the catalog's shape).
+const terminal = JSON.parse(readFileSync(path.join(root, 'scripts/strings-terminal.json'), 'utf8'))
+for (const [key, entry] of Object.entries(terminal)) strings[key] ??= entry
+
 const out = path.join(root, 'App/Resources/Localizable.xcstrings')
 mkdirSync(path.dirname(out), { recursive: true })
-writeFileSync(out, JSON.stringify({ sourceLanguage: 'en', strings, version: '1.0' }, null, 2) + '\n')
+const sorted = Object.fromEntries(Object.entries(strings).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+writeFileSync(out, JSON.stringify({ sourceLanguage: 'en', strings: sorted, version: '1.0' }, null, 2) + '\n')
 console.log(`wrote ${Object.keys(strings).length} keys to ${path.relative(process.cwd(), out)}`)
