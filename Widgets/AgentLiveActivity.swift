@@ -157,8 +157,10 @@ struct AgentLiveActivity: Widget {
           .padding(.horizontal, 4)
         }
       } compactLeading: {
-        // The island says the state with a light, nothing more.
+        // The island says the state with a light, nothing more. The island cuts this view off at its own
+        // edge, so it reaches past the light as far as the glow does, or the glow ends in a straight line.
         StatusLight(phase: context.state.phase)
+          .padding(.trailing, 14)
       } compactTrailing: {
         EmptyView()
       } minimal: {
