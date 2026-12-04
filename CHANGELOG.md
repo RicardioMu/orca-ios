@@ -5,6 +5,27 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-04
+
+### Changed
+
+- The terminal is presented as iGhostVT presents one. It fills the tab down to the keyboard, a tap raises
+  or lowers the keyboard, and the grid follows what is left above it. The resting key row, the Live input
+  field and its image and dictation buttons are gone.
+- The app is named Orca iOS on the Home Screen.
+
+### Added
+
+- Settings › Terminal › Accessory Keys: choose, reorder and add the keys on the bar above the keyboard.
+- Find in a terminal, from its long-press menu.
+- Copy as One Line, Open Link and Find Selection for selected text in a terminal.
+- Dropping a picture on a terminal uploads it to the desktop and types its path, as pasting one does.
+
+### Fixed
+
+- A terminal opened in a new tab showed scaled down to the desktop's width until something resized it.
+- The Dynamic Island cut the status light's glow off in a straight line on its right.
+
 ## [0.1.7] - 2026-12-03
 
 ### Fixed
