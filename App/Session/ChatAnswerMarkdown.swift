@@ -141,7 +141,8 @@ final class ChatAnswerMarkdownView: UIView {
 
   private func contentChanged() {
     invalidateIntrinsicContentSize()
-    guard grows, window != nil, bounds.height > 0 else { return }
+    // A row sized while the words were still empty lays this view out 0 tall; that row has to hear too.
+    guard grows, window != nil, bounds.width > 0 else { return }
     if abs(intrinsicContentSize.height - bounds.height) > 0.5 { onHeightChange?() }
   }
 
