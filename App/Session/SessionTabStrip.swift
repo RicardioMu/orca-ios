@@ -160,7 +160,7 @@ final class SessionTabStrip: UIView {
       : tab.title.isEmpty ? String(localized: "session.header.terminalTitle", defaultValue: "Terminal") : tab.title
     // The workspace's agent state belongs to the tab on screen; the others stay quiet.
     chip.show(
-      id: tab.id, title: title, mark: AgentMark.icon(for: agent), icon: icon, shown: shown,
+      id: tab.id, title: title, mark: AgentMark.icon(for: agent), logo: AgentMark.logo(for: agent, size: 14), icon: icon, shown: shown,
       filled: shown && tabs.count > 1, state: shown ? agentState : nil, terminalAppearance: terminalAppearance)
   }
 
@@ -204,6 +204,7 @@ private final class TabChip: UIControl {
   private let close = UIButton(type: .system)
   private let fill = UIView()
   private let mark = FilledIconView(size: 14)
+  private let logo = UIImageView()
   private let icon = LucideView(.squareTerminal, size: 14, strokeWidth: 2.1, color: Palette.textSecondary)
   private let spinner = UIActivityIndicatorView(style: .medium)
   private let dot = UIView()
@@ -224,7 +225,9 @@ private final class TabChip: UIControl {
     dot.translatesAutoresizingMaskIntoConstraints = false
     title.lineBreakMode = .byTruncatingTail
     title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    let row = UIStackView(arrangedSubviews: [dot, spinner, mark, icon, title])
+    logo.contentMode = .scaleAspectFit
+    logo.translatesAutoresizingMaskIntoConstraints = false
+    let row = UIStackView(arrangedSubviews: [dot, spinner, mark, logo, icon, title])
     row.spacing = 6
     row.alignment = .center
     row.isUserInteractionEnabled = false
@@ -257,6 +260,8 @@ private final class TabChip: UIControl {
       { let center = row.centerXAnchor.constraint(equalTo: centerXAnchor); center.priority = .defaultHigh; return center }(),
       dot.widthAnchor.constraint(equalToConstant: 6),
       dot.heightAnchor.constraint(equalToConstant: 6),
+      logo.widthAnchor.constraint(equalToConstant: 14),
+      logo.heightAnchor.constraint(equalToConstant: 14),
     ])
     isAccessibilityElement = true
   }
@@ -264,7 +269,8 @@ private final class TabChip: UIControl {
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   func show(
-    id: String, title text: String, mark agentMark: FilledIcon?, icon kind: Lucide, shown: Bool, filled: Bool, state: String?,
+    id: String, title text: String, mark agentMark: FilledIcon?, logo agentLogo: UIImage? = nil, icon kind: Lucide, shown: Bool,
+    filled: Bool, state: String?,
     terminalAppearance: UIUserInterfaceStyle
   ) {
     tabId = id
@@ -279,8 +285,10 @@ private final class TabChip: UIControl {
     if working { spinner.startAnimating() } else { spinner.stopAnimating() }
     mark.icon = agentMark
     mark.isHidden = agentMark == nil || working
+    logo.image = agentLogo
+    logo.isHidden = agentLogo == nil || working
     icon.icon = kind
-    icon.isHidden = agentMark != nil || working
+    icon.isHidden = agentMark != nil || agentLogo != nil || working
     let attention = ["permission", "waiting", "blocked", "failed"].contains(state ?? "")
     dot.isHidden = !attention
     dot.backgroundColor = AgentStatusDot.color(for: state ?? "idle")

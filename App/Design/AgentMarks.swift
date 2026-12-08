@@ -15,6 +15,21 @@ enum AgentMark {
     }
   }
 
+  /// The bundled logo (AgentLogos) for an agent the official app draws from its favicon rather than a mark.
+  static func logo(for agent: String?, size: CGFloat) -> UIImage? {
+    guard let agent, icon(for: agent) == nil else { return nil }
+    let type = agent == "opencode2" ? "opencode" : agent
+    guard let asset = UIImage(named: "AgentLogos/\(type)") else { return nil }
+    return UIGraphicsImageRenderer(size: CGSize(width: size, height: size)).image { _ in
+      asset.draw(in: CGRect(x: 0, y: 0, width: size, height: size))
+    }.withRenderingMode(.alwaysOriginal)
+  }
+
+  /// An agent's mark or logo, for a menu; the terminal glyph for one with neither.
+  static func menuImage(for agent: String, size: CGFloat) -> UIImage {
+    icon(for: agent)?.image(size: size) ?? logo(for: agent, size: size) ?? Lucide.squareTerminal.image(size: size)
+  }
+
   static func overlayType(for agent: String?) -> String? {
     guard let agent = agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
     let type: String = switch agent {

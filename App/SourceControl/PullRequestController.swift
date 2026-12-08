@@ -335,7 +335,7 @@ final class PullRequestController {
           throw PullRequestReplyError.refused(
             String(localized: "session.prAiTriageLaunch.loadFailed", defaultValue: "Could not load the available agents."))
         }
-        let result = try await api.launchAgent(agent, worktree: "id:\(worktreeId)", prompt: text, operationId: UUID().uuidString)
+        let result = try await api.launchAgent(agent, worktree: "id:\(worktreeId)", prompt: text, operationId: AgentSessionMutation.newOperationId())
         // A missing receipt underclaims, as the official client does: the agent may run without the prompt.
         let outcome = result["prompt"]?["outcome"]?.stringValue
         guard outcome != nil, outcome != "not-delivered" else {

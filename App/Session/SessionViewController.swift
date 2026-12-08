@@ -110,6 +110,7 @@ final class SessionViewController: UIViewController {
     let api = session.api
     let selector = selector
     Task { await api.activate(worktree: selector) }
+    prefetchNewTabAgents()
     // The tabs this workspace had last time show at once, so its chat opens without waiting for the desktop.
     let tabsCache = FrameCache(name: "tabs-" + session.host.id.uuidString + "-" + worktreeId)
     if let cached = tabsCache.load().last {
@@ -668,12 +669,7 @@ final class SessionViewController: UIViewController {
           title: String(localized: "session.header.terminalTitle", defaultValue: "Terminal"),
           image: Lucide.squareTerminal.image(size: 18)
         ) { [weak self] _ in self?.run { try await api.createTerminalTab(worktree: selector) } },
-        UIAction(title: "Claude", image: AgentMark.claude.image(size: 18)) { [weak self] _ in
-          self?.run { try await api.createChat(agent: "claude", worktree: selector) }
-        },
-        UIAction(title: "Codex", image: AgentMark.codex.image(size: 18)) { [weak self] _ in
-          self?.run { try await api.createChat(agent: "codex", worktree: selector) }
-        },
+        agentMenu(),
         UIMenu(
           options: .displayInline,
           children: [
@@ -688,6 +684,82 @@ final class SessionViewController: UIViewController {
           ]),
       ])
   }
+
+  /// The agents the desktop found installed for this workspace, as the official New tab sheet lists them:
+  /// the host's default first, the ones turned off left out, the rest in its catalog order. Read once; until
+  /// it arrives, and on a host that can't say, Claude and Codex.
+  private var newTabAgents: [String]?
+
+  private func agentMenu() -> UIMenuElement {
+    UIDeferredMenuElement.uncached { [weak self] completion in
+      guard let self else { return completion([]) }
+      let actions = { (agents: [String]) in
+        agents.map { agent in
+          UIAction(title: NewWorkspaceViewController.agentNames[agent] ?? agent, image: AgentMark.menuImage(for: agent, size: 18)) {
+            [weak self] _ in self?.startAgent(agent)
+          }
+        }
+      }
+      if let agents = self.newTabAgents { return completion(actions(agents)) }
+      self.prefetchNewTabAgents()
+      Task { @MainActor in
+        // A slow or unreachable desktop doesn't hold the menu: Claude and Codex now, the full list next time.
+        for _ in 0..<30 where self.newTabAgents == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        completion(actions(self.newTabAgents ?? ["claude", "codex"]))
+      }
+    }
+  }
+
+  private var newTabAgentsLoading = false
+
+  /// Reads the list ahead of the first tap on +, so the menu opens with it.
+  private func prefetchNewTabAgents() {
+    guard newTabAgents == nil, !newTabAgentsLoading else { return }
+    newTabAgentsLoading = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      let agents = await self.loadNewTabAgents()
+      self.newTabAgentsLoading = false
+      if let agents { self.newTabAgents = agents }
+    }
+  }
+
+  /// nil when the desktop couldn't be asked, so the next open asks again.
+  private func loadNewTabAgents() async -> [String]? {
+    let api = session.api
+    async let found = try? api.detectAgents(worktreeId: worktreeId)
+    async let policy = api.agentLaunchPolicy()
+    let (detected, launch) = await (found, policy)
+    guard let detected else { return nil }
+    let disabled = launch?.disabled ?? []
+    let order = Self.agentOrder
+    var agents = detected.filter { !disabled.contains($0) }
+      .sorted { (order.firstIndex(of: $0) ?? order.count) < (order.firstIndex(of: $1) ?? order.count) }
+    if let first = launch?.defaultAgent, let index = agents.firstIndex(of: first) {
+      agents.insert(agents.remove(at: index), at: 0)
+    }
+    return agents.isEmpty ? ["claude", "codex"] : agents
+  }
+
+  /// Claude and Codex open as chats here; any other agent goes through the host's launch, which opens a chat
+  /// where the host can run one and its CLI in a terminal tab where it can't.
+  private func startAgent(_ agent: String) {
+    let api = session.api
+    let selector = selector
+    if ["claude", "codex"].contains(agent) || session.status?.capabilities.contains(HostCapability.agentLaunch) != true {
+      run { _ = try await api.createChat(agent: agent, worktree: selector) }
+    } else {
+      run { _ = try await api.launchAgent(agent, worktree: selector, prompt: nil, operationId: AgentSessionMutation.newOperationId()) }
+    }
+  }
+
+  /// The desktop's catalog order (tui-agent-selection.ts TUI_AGENT_AUTO_PICK_ORDER).
+  private static let agentOrder = [
+    "claude", "claude-agent-teams", "openclaude", "codex", "grok", "copilot", "opencode2", "opencode", "mimo-code", "ante",
+    "trae", "muse", "dsh", "qoder", "qoder-cn", "zcode", "pi", "omp", "prime-agent", "gemini", "antigravity", "aider",
+    "goose", "amp", "kilo", "kiro", "crush", "aug", "autohand", "cline", "codebuff", "freebuff", "command-code", "continue",
+    "cursor", "droid", "kimi", "mistral-vibe", "qwen-code", "rovo", "hermes", "devin", "openclaw", "codebuddy", "jcode",
+  ]
 
   /// The new-tab sheet's Profile row (MobileBrowserProfilePicker.tsx): which of the host's browser profiles a
   /// new browser tab opens in, read when the menu opens. Hidden with one profile, or on a host that lists none.

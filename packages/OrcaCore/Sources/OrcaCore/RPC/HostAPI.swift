@@ -167,6 +167,13 @@ public struct HostAPI: Sendable {
     return sessionId
   }
 
+  /// The agents installed where a workspace runs (`preflight.detectAgents`), in the host's order.
+  public func detectAgents(worktreeId: String) async throws -> [String] {
+    let reply = try await connection.request("preflight.detectAgents", ["worktreeId": .string(worktreeId)], timeout: .seconds(30))
+    let list = reply.arrayValue ?? reply["agents"]?.arrayValue ?? reply["detectedAgents"]?.arrayValue ?? []
+    return list.compactMap(\.stringValue)
+  }
+
   public func createTerminalTab(worktree selector: String) async throws {
     _ = try await connection.request("session.tabs.createTerminal", ["worktree": .string(selector)])
   }
