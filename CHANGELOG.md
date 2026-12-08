@@ -5,6 +5,13 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-09
+
+### Added
+
+- The Usage tab shows limits for the other agents the desktop reads them for, Antigravity among them: a
+  bar per model pool, then the month and week, and the desktop's reason when it couldn't read them.
+
 ## [0.1.9] - 2026-12-08
 
 ### Added
