@@ -5,6 +5,22 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-08
+
+### Added
+
+- The + menu lists every agent the desktop finds for the workspace, its default first, instead of only
+  Claude and Codex. Agents other than those two start through the desktop, which opens a chat where it can
+  run one.
+
+### Fixed
+
+- DeepSeek Harness, Antigravity and other agents drawn from a logo showed no icon in the menu or on
+  their tabs.
+- Words an agent wrote between two commands could stay hidden until the chat was reopened.
+- Starting an agent from the phone (the + menu, or fixing checks in source control) was refused by the
+  desktop with "Malformed launch operation id".
+
 ## [0.1.8] - 2026-12-04
 
 ### Changed
