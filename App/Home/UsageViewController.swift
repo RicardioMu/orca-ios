@@ -99,14 +99,23 @@ final class UsageViewController: UIViewController {
       guard let accounts, let entry = provider == "claude" ? accounts.claude : accounts.codex as ProviderAccounts?,
         entry.usage?.session != nil || entry.usage?.weekly != nil || entry.usage?.fableWeekly != nil
       else { continue }
-      let aside = entry.usage?.updatedAt.map { updated -> String in
-        let seconds = Date().timeIntervalSince1970 - updated / 1000
-        guard seconds >= 60 else { return String(localized: "home.usage.updatedJustNow", defaultValue: "Updated just now") }
-        return String(
-          format: String(localized: "home.usage.updatedAgo", defaultValue: "Updated %1$@ ago"), RelativeTime.short(updated) ?? "")
-      }
-      stack.addArrangedSubview(heading(label, aside: aside, top: 20))
+      stack.addArrangedSubview(heading(label, aside: Self.updated(entry.usage), top: 20))
       stack.addArrangedSubview(AccountCard(provider: entry, mark: mark))
+    }
+    // Other agents the desktop reads limits for, such as Antigravity's model pools.
+    for usage in accounts?.others ?? [] {
+      stack.addArrangedSubview(
+        heading(HostAccountsViewController.providerName(usage.provider), aside: Self.updated(usage), top: 20))
+      stack.addArrangedSubview(OtherUsageCard(usage: usage))
+    }
+  }
+
+  private static func updated(_ usage: ProviderUsage?) -> String? {
+    usage?.updatedAt.map { updated -> String in
+      let seconds = Date().timeIntervalSince1970 - updated / 1000
+      guard seconds >= 60 else { return String(localized: "home.usage.updatedJustNow", defaultValue: "Updated just now") }
+      return String(
+        format: String(localized: "home.usage.updatedAgo", defaultValue: "Updated %1$@ ago"), RelativeTime.short(updated) ?? "")
     }
   }
 
@@ -279,14 +288,56 @@ private final class AccountCard: UIView {
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+/// Another agent's limits (usage-provider-windows.ts getUsageWindowSections): a named pool per line, as
+/// Antigravity reads one per model group, then its month and week; or its 5-hour and 7-day windows. What the
+/// desktop said when it couldn't read them, under the bars.
+private final class OtherUsageCard: UIView {
+  init(usage: ProviderUsage) {
+    super.init(frame: .zero)
+    backgroundColor = Palette.bgPanel
+    layer.cornerRadius = Radius.surface
+    let column = UIStackView()
+    column.axis = .vertical
+    column.spacing = 10
+    column.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(column)
+    column.pin(to: self, insets: UIEdgeInsets(top: 14, left: Spacing.lg, bottom: 14, right: Spacing.lg))
+
+    var rows: [UsageBarRow] = usage.buckets.map { UsageBarRow(label: $0.name, window: $0.window, named: true) }
+    if let monthly = usage.monthly { rows.append(UsageBarRow(label: Self.length(monthly.windowMinutes), window: monthly)) }
+    // The rollup that repeats a weekly pool already listed is left out, as Antigravity's most-used one does.
+    let weeklyRepeats = usage.weekly.map { weekly in
+      usage.buckets.contains {
+        $0.window.windowMinutes == 10_080 && $0.window.usedPercent == weekly.usedPercent && $0.window.resetsAt == weekly.resetsAt
+      }
+    } ?? false
+    if usage.buckets.isEmpty, let session = usage.session { rows.append(UsageBarRow(label: Self.length(session.windowMinutes), window: session)) }
+    if !weeklyRepeats, let weekly = usage.weekly { rows.append(UsageBarRow(label: Self.length(weekly.windowMinutes), window: weekly)) }
+    rows.forEach(column.addArrangedSubview)
+    if let error = usage.error, !error.isEmpty {
+      column.addArrangedSubview(TextLabel(error, size: 13, color: Palette.textSecondary, lineHeight: 18, lines: 0))
+    }
+  }
+
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  /// 5h, 7d, 30d: a window's length in the meter's short form.
+  private static func length(_ minutes: Int) -> String {
+    guard minutes > 0 else { return "7d" }
+    return minutes % 1440 == 0 ? "\(minutes / 1440)d" : "\(max(1, minutes / 60))h"
+  }
+}
+
 /// A limit window (accounts/usage/UsageBar.tsx): its name, the bar coloured by how much is used, the percent,
-/// and when it resets.
+/// and when it resets. A pool's own name (`named`) is too long for the label column and goes on a line above.
 private final class UsageBarRow: UIView {
-  init(label: String, window: UsageWindow) {
+  init(label: String, window: UsageWindow, named: Bool = false) {
     super.init(frame: .zero)
     // mobile-home-usage-styles.ts meter: a 26 pt 13 pt label, a 6 pt track 10 pt either side, a 13 pt value,
     // the reset 12 pt under the track.
-    let name = TextLabel(label, size: 13, color: Palette.textSecondary, lines: 1)
+    let title = TextLabel(named ? label : nil, size: 13, color: Palette.textSecondary, lines: 1)
+    title.lineBreakMode = .byTruncatingTail
+    let name = TextLabel(named ? nil : label, size: 13, color: Palette.textSecondary, lines: 1)
     name.adjustsFontSizeToFitWidth = true
     name.minimumScaleFactor = 0.7
     let track = UIView()
@@ -305,17 +356,20 @@ private final class UsageBarRow: UIView {
     let shown = UsagePercentageDisplay.current == .used ? Int(used) : 100 - Int(used)
     let percent = TextLabel("\(shown)%", size: 13, alignment: .right, tabular: true)
     let reset = TextLabel(Self.resetText(window), size: 12, color: Palette.textMuted)
-    for view in [name, track, percent, reset] as [UIView] { addSubview(view) }
+    for view in [title, name, track, percent, reset] as [UIView] { addSubview(view) }
     NSLayoutConstraint.activate([
+      title.leadingAnchor.constraint(equalTo: leadingAnchor),
+      title.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+      title.topAnchor.constraint(equalTo: topAnchor),
       name.leadingAnchor.constraint(equalTo: leadingAnchor),
       name.centerYAnchor.constraint(equalTo: percent.centerYAnchor),
-      name.widthAnchor.constraint(equalToConstant: 26),
-      track.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 36),
+      name.widthAnchor.constraint(equalToConstant: named ? 0 : 26),
+      track.leadingAnchor.constraint(equalTo: leadingAnchor, constant: named ? 0 : 36),
       track.centerYAnchor.constraint(equalTo: percent.centerYAnchor),
       track.heightAnchor.constraint(equalToConstant: 6),
       track.trailingAnchor.constraint(equalTo: percent.leadingAnchor, constant: -10),
       percent.trailingAnchor.constraint(equalTo: trailingAnchor),
-      percent.topAnchor.constraint(equalTo: topAnchor),
+      named ? percent.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 4) : percent.topAnchor.constraint(equalTo: topAnchor),
       percent.widthAnchor.constraint(greaterThanOrEqualToConstant: 40),
       fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
       fill.topAnchor.constraint(equalTo: track.topAnchor),
