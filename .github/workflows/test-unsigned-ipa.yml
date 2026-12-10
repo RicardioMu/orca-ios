@@ -1,0 +1,148 @@
+name: Package unsigned Orca iOS
+
+on:
+  push:
+    branches: ['test/unsigned-ipa-4911960-20261210']
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: '4911960b3e0d3dc5915853c735d01d3418033cf3'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  ipa:
+    name: Build unsigned iphoneos IPA
+    if: github.repository_id == 1491099893
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify source checkout
+        run: |
+          head="$(git rev-parse HEAD)"
+          test "$head" = "$CANDIDATE_SHA"
+          printf "Candidate: %s\n" "$head"
+          printf "IPA_NAME=Orca-iOS-%s-unsigned.ipa\n" "${head:0:7}" >> "$GITHUB_ENV"
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build the IPA
+        run: scripts/ipa.sh "$RUNNER_TEMP/$IPA_NAME"
+      - name: Verify IPA and compute SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          check="$(mktemp -d)"
+          unzip -q "$IPA_NAME" -d "$check"
+          app="$check/Payload/Orca.app"
+          widget="$app/PlugIns/OrcaWidgets.appex"
+
+          verify_bundle() {
+            local bundle="$1" identifier="$2" executable platform
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$bundle/Info.plist")" = "$identifier"
+            executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$bundle/Info.plist")"
+            test -x "$bundle/$executable"
+            test "$(xcrun lipo -archs "$bundle/$executable")" = "arm64"
+            platform="$(xcrun vtool -show-build "$bundle/$executable" | awk '$1 == "platform" { print $2 }')"
+            test "$platform" = "IOS"
+            test ! -e "$bundle/_CodeSignature"
+            test ! -e "$bundle/embedded.mobileprovision"
+            if xcrun otool -l "$bundle/$executable" | grep "LC_CODE_SIGNATURE"; then
+              echo "Unexpected Mach-O code signature in $identifier" >&2
+              exit 1
+            fi
+            printf "%s: iphoneos arm64, unsigned\n" "$identifier"
+          }
+
+          verify_bundle "$app" com.thm.orcaios
+          test -x "$app/Orca"
+          verify_bundle "$widget" com.thm.orcaios.widgets
+          shasum -a 256 "$IPA_NAME" | tee "$IPA_NAME.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orca-iOS-4911960-unsigned
+          path: |
+            ${{ runner.temp }}/${{ env.IPA_NAME }}
+            ${{ runner.temp }}/${{ env.IPA_NAME }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  screenshots:
+    name: Capture synthetic iPhone screenshots
+    needs: ipa
+    runs-on: xcode-27
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify source checkout
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Debug simulator preview
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/group-preview"
+          xcodegen --quiet
+          xcodebuild -project Orca.xcodeproj -scheme Orca -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/preview-build" -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$RUNNER_TEMP/group-preview/build.log" | xcbeautify --renderer github-actions
+      - name: Boot simulator and capture room
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/group-preview"
+          exec > >(tee -a "$output/simulator.log") 2>&1
+          xcrun simctl list devices available -j > "$output/devices.json"
+          udid="$(python3 - "$output/devices.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              runtimes = json.load(stream)["devices"]
+          devices = [device for runtime, entries in runtimes.items() if ".iOS-" in runtime
+                     for device in entries if device["name"].startswith("iPhone") and device["isAvailable"]]
+          devices.sort(key=lambda device: (not device["name"].endswith("e"), "Max" in device["name"], device["name"]))
+          if not devices:
+              raise SystemExit("No available iPhone simulator in the xcode-27 image")
+          print(devices[0]["udid"])
+          PY
+          )"
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl status_bar "$udid" override --time "9:41" --dataNetwork wifi --wifiMode active --wifiBars 3 --cellularMode active --cellularBars 4 --batteryState unplugged --batteryLevel 100
+          app="$RUNNER_TEMP/preview-build/Build/Products/Debug-iphonesimulator/Orca.app"
+          xcrun simctl install "$udid" "$app"
+          bundle=com.thm.orcaios
+          capture() {
+            local appearance="$1" section="$2"
+            shift 2
+            xcrun simctl terminate "$udid" "$bundle" >/dev/null 2>&1 || true
+            xcrun simctl ui "$udid" appearance "$appearance"
+            xcrun simctl launch "$udid" "$bundle" --preview-bot-group "$@"
+            sleep 3
+            xcrun simctl io "$udid" screenshot "$output/group-$appearance-$section.png"
+          }
+          capture light top --preview-group-top
+          capture dark top --preview-group-top
+          capture light keyboard --preview-group-keyboard
+          capture dark keyboard --preview-group-keyboard
+      - name: Upload screenshots and diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orca-iOS-4911960-synthetic-preview
+          path: ${{ runner.temp }}/group-preview/
+          if-no-files-found: warn
+          retention-days: 14
