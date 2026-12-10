@@ -1,0 +1,76 @@
+name: Package unsigned Orca iOS
+
+on:
+  push:
+    branches: ['test/unsigned-ipa-19cd75d-20261210']
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: '19cd75d1406f243a6fef8942d7cc038b091fbe18'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  ipa:
+    name: Build unsigned iphoneos IPA
+    if: github.repository_id == 1491099893
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify source checkout
+        run: |
+          head="$(git rev-parse HEAD)"
+          test "$head" = "$CANDIDATE_SHA"
+          printf "Candidate: %s\n" "$head"
+          printf "IPA_NAME=Orca-iOS-%s-unsigned.ipa\n" "${head:0:7}" >> "$GITHUB_ENV"
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build the IPA
+        run: scripts/ipa.sh "$RUNNER_TEMP/$IPA_NAME"
+      - name: Verify IPA and compute SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          check="$(mktemp -d)"
+          unzip -q "$IPA_NAME" -d "$check"
+          app="$check/Payload/Orca.app"
+          widget="$app/PlugIns/OrcaWidgets.appex"
+
+          verify_bundle() {
+            local bundle="$1" identifier="$2" executable platform
+            test "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$bundle/Info.plist")" = "$identifier"
+            executable="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$bundle/Info.plist")"
+            test -x "$bundle/$executable"
+            test "$(xcrun lipo -archs "$bundle/$executable")" = "arm64"
+            platform="$(xcrun vtool -show-build "$bundle/$executable" | awk '$1 == "platform" { print $2 }')"
+            test "$platform" = "IOS"
+            test ! -e "$bundle/_CodeSignature"
+            test ! -e "$bundle/embedded.mobileprovision"
+            if xcrun otool -l "$bundle/$executable" | grep "LC_CODE_SIGNATURE"; then
+              echo "Unexpected Mach-O code signature in $identifier" >&2
+              exit 1
+            fi
+            printf "%s: iphoneos arm64, unsigned\n" "$identifier"
+          }
+
+          verify_bundle "$app" com.thm.orcaios
+          test -x "$app/Orca"
+          verify_bundle "$widget" com.thm.orcaios.widgets
+          shasum -a 256 "$IPA_NAME" | tee "$IPA_NAME.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Orca-iOS-19cd75d-unsigned
+          path: |
+            ${{ runner.temp }}/${{ env.IPA_NAME }}
+            ${{ runner.temp }}/${{ env.IPA_NAME }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
