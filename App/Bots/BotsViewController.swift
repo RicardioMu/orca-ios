@@ -28,10 +28,20 @@ enum BotDirectory {
 
 /// The Bots tab (home/tabs/MobileHomeBotsTab.tsx).
 final class BotsViewController: UIViewController, UICollectionViewDelegate {
+  private enum RowKey: Hashable {
+    case bot(BotKey)
+    case group(hostId: UUID, groupId: String)
+  }
+
+  private enum Row {
+    case bot(Bot, HostSession)
+    case group(BotGroup, HostSession)
+  }
+
   private let model = AppModel.shared
   private lazy var collection = UICollectionView(frame: .zero, collectionViewLayout: Self.layout())
-  private var dataSource: UICollectionViewDiffableDataSource<Int, BotKey>!
-  private var rows: [BotKey: (Bot, HostSession)] = [:]
+  private var dataSource: UICollectionViewDiffableDataSource<Int, RowKey>!
+  private var rows: [RowKey: Row] = [:]
   private let empty = TextLabel(
     String(localized: "bots.list.noBotsYet", defaultValue: "No bots yet"), size: 15, color: Palette.textSecondary)
 
@@ -77,9 +87,24 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
       empty.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: Spacing.lg),
       empty.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: Spacing.sm),
     ])
-    let cell = UICollectionView.CellRegistration<UICollectionViewListCell, BotKey> { [weak self] cell, _, key in
-      guard let self, let (bot, session) = self.rows[key] else { return }
-      cell.contentConfiguration = BotRowConfiguration.make(bot: bot, session: session, showHost: true)
+    let cell = UICollectionView.CellRegistration<UICollectionViewListCell, RowKey> { [weak self] cell, _, key in
+      guard let row = self?.rows[key] else { return }
+      switch row {
+      case let .bot(bot, session):
+        cell.contentConfiguration = BotRowConfiguration.make(bot: bot, session: session, showHost: true)
+        cell.accessories = []
+      case let .group(group, session):
+        var content = UIListContentConfiguration.subtitleCell()
+        content.text = group.name
+        content.secondaryText = [session.name, group.latest.map { MarkdownPreview.plain($0.text) }]
+          .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        content.secondaryTextProperties.numberOfLines = 1
+        content.secondaryTextProperties.color = Palette.textMuted
+        content.image = Lucide.users.image(size: 24, strokeWidth: 1.7)
+        content.imageProperties.tintColor = Palette.textSecondary
+        cell.contentConfiguration = content
+        cell.accessories = [.disclosureIndicator()]
+      }
       var background = UIBackgroundConfiguration.listCell()
       background.backgroundColor = Palette.bgBase
       cell.backgroundConfiguration = background
@@ -91,14 +116,26 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
 
   override func updateProperties() {
     super.updateProperties()
-    let all = BotDirectory.all(model)
-    rows = Dictionary(uniqueKeysWithValues: all.map { ($0.key, ($0.bot, $0.session)) })
-    var snapshot = NSDiffableDataSourceSnapshot<Int, BotKey>()
+    let bots = BotDirectory.all(model).map { (RowKey.bot($0.key), Row.bot($0.bot, $0.session)) }
+    let listedGroups = model.orderedHosts.compactMap { model.session(for: $0.id) }.flatMap { session in
+      session.botGroups.map { (group: $0, session: session) }
+    }
+    let recentGroups = listedGroups.sorted {
+      ($0.group.latest?.at ?? $0.group.createdAt) > ($1.group.latest?.at ?? $1.group.createdAt)
+    }
+    let groups = recentGroups.map { group, session in
+      (RowKey.group(hostId: session.host.id, groupId: group.id), Row.group(group, session))
+    }
+    let all = groups + bots
+    rows = Dictionary(all, uniquingKeysWith: { first, _ in first })
+    var seen = Set<RowKey>()
+    let keys = all.map(\.0).filter { seen.insert($0).inserted }
+    var snapshot = NSDiffableDataSourceSnapshot<Int, RowKey>()
     snapshot.appendSections([0])
-    snapshot.appendItems(all.map(\.key))
-    snapshot.reconfigureItems(all.map(\.key))
+    snapshot.appendItems(keys)
+    snapshot.reconfigureItems(keys)
     dataSource.apply(snapshot, animatingDifferences: view.window != nil)
-    empty.isHidden = !all.isEmpty
+    empty.isHidden = !keys.isEmpty
   }
 
   private static func layout() -> UICollectionViewLayout {
@@ -111,7 +148,12 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
   func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
     Haptics.select()
     collectionView.deselectItem(at: indexPath, animated: true)
-    guard let key = dataSource.itemIdentifier(for: indexPath), let (bot, session) = rows[key] else { return }
-    BotDirectory.open(bot, in: session, from: navigationController)
+    guard let key = dataSource.itemIdentifier(for: indexPath), let row = rows[key] else { return }
+    switch row {
+    case let .bot(bot, session):
+      BotDirectory.open(bot, in: session, from: navigationController)
+    case let .group(group, session):
+      navigationController?.pushViewController(BotGroupViewController(session: session, group: group), animated: true)
+    }
   }
 }

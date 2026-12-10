@@ -28,7 +28,10 @@ final class BotItemViewController: UIViewController {
   private var loaded = false
   private var sections: [(title: String?, rows: [Row])] = []
   private let table = UITableView(frame: .zero, style: .insetGrouped)
-  private let composer = BotItemCommentBar()
+  private let composer = BotMessageComposer(
+    prompt: String(localized: "bots.items.comment.add", defaultValue: "Add a comment…"),
+    fieldLabel: String(localized: "bots.items.comment.label", defaultValue: "Comment"),
+    sendLabel: String(localized: "bots.items.comment.submit", defaultValue: "Comment"))
   /// The id of a comment whose reply was lost: sending the same text again reuses it, so it lands once.
   private var pendingRequest: (text: String, id: String)?
 
@@ -474,20 +477,22 @@ extension BotItemViewController: UITableViewDataSource, UITableViewDelegate {
   }
 }
 
-/// The comment box under an item's Activity: a growing text view and a send button.
-final class BotItemCommentBar: UIView, UITextViewDelegate {
+/// A growing text view and a send button for Bot messages.
+final class BotMessageComposer: UIView, UITextViewDelegate {
   var onSend: ((String) -> Void)?
   var isEnabled = true { didSet { update() } }
   var isSending = false { didSet { update() } }
 
   private let field = UITextView()
-  private let placeholder = TextLabel(
-    String(localized: "bots.items.comment.add", defaultValue: "Add a comment…"), size: 16, color: Palette.textMuted)
+  private let placeholder: TextLabel
   private let send = UIButton(configuration: .prominentGlass())
   private var height: NSLayoutConstraint!
 
-  override init(frame: CGRect) {
-    super.init(frame: frame)
+  var text: String { field.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+  init(prompt: String, fieldLabel: String, sendLabel: String) {
+    placeholder = TextLabel(prompt, size: 16, color: Palette.textMuted)
+    super.init(frame: .zero)
     backgroundColor = Palette.bgBase
     let box = UIView()
     box.backgroundColor = Palette.composerSurface
@@ -503,17 +508,17 @@ final class BotItemCommentBar: UIView, UITextViewDelegate {
     field.isScrollEnabled = false
     field.textContainerInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
     field.textContainer.lineFragmentPadding = 0
-    field.accessibilityLabel = String(localized: "bots.items.comment.label", defaultValue: "Comment")
+    field.accessibilityLabel = fieldLabel
     field.translatesAutoresizingMaskIntoConstraints = false
     send.configuration?.image = Lucide.arrowUp.image(size: 18, strokeWidth: 2.4)
     send.configuration?.cornerStyle = .capsule
     send.tintColor = Palette.createActionFill
-    send.accessibilityLabel = String(localized: "bots.items.comment.submit", defaultValue: "Comment")
+    send.accessibilityLabel = sendLabel
     send.translatesAutoresizingMaskIntoConstraints = false
     send.addAction(
       UIAction { [weak self] _ in
         guard let self else { return }
-        let text = self.field.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = self.text
         guard !text.isEmpty else { return }
         self.onSend?(text)
       }, for: .primaryActionTriggered)
@@ -549,6 +554,21 @@ final class BotItemCommentBar: UIView, UITextViewDelegate {
 
   func clear() {
     field.text = ""
+    textViewDidChange(field)
+  }
+
+  func insertMention(_ name: String) {
+    guard field.isEditable else { return }
+    field.becomeFirstResponder()
+    let source = field.text as NSString
+    let selection = field.selectedRange
+    guard selection.location <= source.length else { return }
+    if selection.location > 0, source.character(at: selection.location - 1) == 64 {
+      field.selectedRange = NSRange(location: selection.location - 1, length: selection.length + 1)
+    }
+    let prefix = source.substring(to: field.selectedRange.location)
+    let spacing = prefix.last.map { $0.isWhitespace ? "" : " " } ?? ""
+    field.insertText("\(spacing)@\(name) ")
     textViewDidChange(field)
   }
 

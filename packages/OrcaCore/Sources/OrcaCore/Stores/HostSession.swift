@@ -17,6 +17,7 @@ public final class HostSession {
   public private(set) var repos: [Repo] = []
   /// The host's bots; empty on a host without them.
   public private(set) var bots = BotsListing()
+  public private(set) var botGroups: [BotGroup] = []
   /// True until the first workspace list arrives.
   public private(set) var isLoading = true
   public private(set) var loadError: String?
@@ -30,6 +31,10 @@ public final class HostSession {
   @ObservationIgnored private var tasks: [Task<Void, Never>] = []
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
   @ObservationIgnored private var refreshQueued = false
+  @ObservationIgnored private var groupRefreshTask: Task<Void, Never>?
+  @ObservationIgnored private var groupRefreshQueued = false
+  @ObservationIgnored private var groupsUnavailableSince: Date?
+  @ObservationIgnored private var groupObservers: [UUID: (String, AsyncStream<Void>.Continuation)] = [:]
 
   /// How often the list is read again even when no event asked for it.
   static let pollInterval: Duration = .seconds(20)
@@ -91,6 +96,7 @@ public final class HostSession {
       return
     }
     let connection = api.connection
+    let api = api
     tasks.append(Task { [weak self] in
       for await entry in await connection.logEvents() {
         guard let self else {
@@ -109,16 +115,40 @@ public final class HostSession {
         let wasConnected = self.connectionState == .connected
         self.connectionState = state
         if state != .connected { self.hasLiveWorktrees = false }
-        self.path = await connection.path
         if state == .connected, !wasConnected {
           self.lastConnectedAt = Date()
           self.connected()
         }
+        self.path = await connection.path
+      }
+    })
+    tasks.append(Task { [weak self] in
+      // One subscription per host. OrcaConnection opens it again after a reconnect.
+      let events = await api.clientEvents()
+      do {
+        for try await event in events.events {
+          guard let self else { return }
+          switch event["type"]?.stringValue {
+          case "ready", "worktreesChanged", "reposChanged", "worktreeRowsChanged", "agentListChanged", "workspaceMetadataSet",
+            "botsChanged":
+            self.scheduleRefresh()
+          default:
+            break
+          }
+          if let change = BotGroupChange(event: event) {
+            self.scheduleGroupRefresh()
+            self.invalidateGroups(change.groupIds)
+          }
+        }
+      } catch {
+        // Polling keeps the lists and any open room fresh on hosts without this stream.
       }
     })
     tasks.append(Task { [weak self] in
       while (try? await Task.sleep(for: Self.pollInterval)) != nil {
         self?.scheduleRefresh()
+        self?.scheduleGroupRefresh()
+        self?.invalidateGroups()
       }
     })
   }
@@ -129,6 +159,9 @@ public final class HostSession {
     }
     tasks = []
     refreshTask?.cancel()
+    groupRefreshTask?.cancel()
+    for (_, continuation) in groupObservers.values { continuation.finish() }
+    groupObservers.removeAll()
     let connection = api.connection
     Task { await connection.close() }
   }
@@ -138,6 +171,8 @@ public final class HostSession {
     let connection = api.connection
     Task { await connection.nudge() }
     scheduleRefresh()
+    scheduleGroupRefresh()
+    invalidateGroups()
   }
 
   /// Reads the workspace list now. Calls made while one read is running fold into a single follow-up.
@@ -177,24 +212,54 @@ public final class HostSession {
         self?.status = status
       }
     })
-    tasks.append(Task { [weak self] in
-      // Events are hints, never data. A second `ready` means the stream reconnected and some were missed.
-      let events = await api.clientEvents()
-      do {
-        for try await event in events.events {
-          switch event["type"]?.stringValue {
-          case "ready", "worktreesChanged", "reposChanged", "worktreeRowsChanged", "agentListChanged", "workspaceMetadataSet",
-            "botsChanged":
-            self?.scheduleRefresh()
-          default:
-            break
-          }
-        }
-      } catch {
-        // The poll keeps the list fresh on a host without this stream.
-      }
-    })
     scheduleRefresh()
+    scheduleGroupRefresh()
+    invalidateGroups()
+  }
+
+  /// A room is visible while it holds this stream. Coalesce wake-ups while it reads.
+  public func botGroupUpdates(groupId: String) -> AsyncStream<Void> {
+    let id = UUID()
+    let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    groupObservers[id] = (groupId, continuation)
+    continuation.onTermination = { [weak self] _ in
+      Task { @MainActor in self?.groupObservers.removeValue(forKey: id) }
+    }
+    if connectionState == .connected { continuation.yield() }
+    return stream
+  }
+
+  private func invalidateGroups(_ groupIds: Set<String>? = nil) {
+    guard connectionState == .connected else { return }
+    for (groupId, continuation) in groupObservers.values where groupIds?.contains(groupId) ?? true {
+      continuation.yield()
+    }
+  }
+
+  private func scheduleGroupRefresh() {
+    guard connectionState == .connected, let connectedAt = lastConnectedAt, groupsUnavailableSince != connectedAt
+    else { return }
+    groupRefreshQueued = true
+    guard groupRefreshTask == nil else { return }
+    groupRefreshTask = Task { [weak self] in
+      guard let self else { return }
+      defer { groupRefreshTask = nil }
+      while groupRefreshQueued, !Task.isCancelled, connectionState == .connected, let connectedAt = lastConnectedAt {
+        groupRefreshQueued = false
+        do {
+          let groups = try await api.botGroups()
+          guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
+          if groups != botGroups { botGroups = groups }
+        } catch let error as RPCError where error.code == "method_not_found" {
+          guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
+          groupsUnavailableSince = connectedAt
+          botGroups = []
+          break
+        } catch {
+          // Keep the previous list if the host is temporarily unavailable. A hint or poll retries it.
+        }
+      }
+    }
   }
 
   private func scheduleRefresh() {
