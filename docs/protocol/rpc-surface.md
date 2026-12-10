@@ -1042,7 +1042,7 @@ Supporting calls: `repo.hooks` (setup script + trust hash), `ui.get`, `worktree.
 
 On Orca desktop v1.4.299, ordinary phone pairings can call the group methods in `runtime-rpc-mobile-bot-methods.ts`. Bot-share devices do not have the same scope. The desktop labels its group records `hostId: 'local'`. The client identifies the actual desktop by the paired connection that returned the record.
 
-- `bots.groups.list {}` returns `{ groups }`. An older host can reply with `method_not_found`.
+- `bots.groups.list {}` returns `{ groups }`. The client checks `bots.groups.v1` from its existing `status.get` and also handles `method_not_found` from the list call.
 - `bots.groups.read { groupId, threadId?, beforeSequence?, includeReplies: true }` returns `{ group, messages, hasEarlier, replyCursor? }`. `beforeSequence` is exclusive and `threadId` is omitted in the original room. Read detached replies in the same room with `replyRange: { first, last, throughId, after? }` and follow `nextReply` as `after` until absent. `throughId` comes from the message page's `replyCursor`.
 - `bots.groups.send { groupId, threadId?, revision, messageId, text }` returns `{ message }`. Keep the UUID if the same write is retried after a lost reply. The host checks for a matching stored message before checking the room revision. The host parses `@Name` and `@everyone` from `text`.
 - `runtime.clientEvents.subscribe` provides `botsChanged` invalidation hints. Scope to the emitting host and any listed `groupIds` for group changes. After a reconnect, read again from the newest page and follow the earlier cursor until the loaded history is reached.

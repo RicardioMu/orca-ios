@@ -61,7 +61,7 @@ import Testing
     let api = HostAPI(connection: connection, clientId: "test-phone")
     let room = BotGroupRoom(groupId: "group", threadId: "thread")
     let groups = try await api.botGroups()
-    #expect(groups.first?.id == room.groupId)
+    #expect(groups.groups.first?.id == room.groupId)
     let initial = try await api.botGroupHistory(room, retaining: nil)
     #expect(initial.messages.map(\.sequence) == [1, 2])
     host.lastSocket?.drop()
@@ -78,6 +78,53 @@ import Testing
     #expect(reads.allSatisfy { $0["threadId"] == "thread" && $0["includeReplies"] == true })
     #expect(reads.contains { $0["replyRange"]?["after"] == ["anchor": 2, "id": 4] })
     await connection.close()
+  }
+
+  @Test func earlierReadAfterRevisionChangeIncludesRequestedAndPreviouslyLoadedPages() async throws {
+    let previousPage = try Self.historyPage(revision: 4, first: 4, last: 5, hasEarlier: true)
+    let olderPage = try Self.historyPage(revision: 5, first: 2, last: 3, hasEarlier: true)
+    let recentPage = try Self.historyPage(revision: 5, first: 5, last: 6, hasEarlier: true)
+    let middlePage = try Self.historyPage(revision: 5, first: 3, last: 4, hasEarlier: true)
+    let oldestPage = try Self.historyPage(revision: 5, first: 1, last: 2, hasEarlier: false)
+    let history = try await BotGroupHistory.recent(retaining: nil) { _, _ in previousPage }
+    var cursors: [Int?] = []
+    let expanded = try await history.earlier { before, _ in
+      cursors.append(before)
+      switch before {
+      case 4: return olderPage
+      case nil: return recentPage
+      case 5: return middlePage
+      case 3: return oldestPage
+      default: throw BotGroupReadError.inconsistentPage
+      }
+    }
+    #expect(cursors == [4, nil, 5, 3])
+    #expect(expanded.group.revision == 5)
+    #expect(expanded.messages.map(\.sequence) == [2, 3, 4, 5, 6])
+    #expect(expanded.hasEarlier)
+  }
+
+  private static func historyPage(revision: Int, first: Int, last: Int, hasEarlier: Bool) throws -> BotGroupPage {
+    var fields = Self.group.objectValue ?? [:]
+    fields["revision"] = .number(Double(revision))
+    return try JSONValue.object([
+      "group": .object(fields), "messages": .array((first...last).map { Self.post($0) }), "hasEarlier": .bool(hasEarlier),
+    ]).decode()
+  }
+
+  @Test func groupListingKeepsUsableRowsAndReportsUnreadableData() throws {
+    var fields = Self.group.objectValue ?? [:]
+    fields["members"] = [["botId": "usable"], ["unexpected": true]]
+    fields["remoteMembers"] = [["name": "Remote", "computer": "Laptop"], ["name": "Incomplete"]]
+    let partial = try BotGroupListing(["groups": [.object(fields), ["unexpected": true]]])
+    #expect(partial.incomplete)
+    #expect(partial.groups.count == 1)
+    #expect(partial.groups.first?.members.map(\.botId) == ["usable"])
+    #expect(partial.groups.first?.remoteMembers?.map(\.name) == ["Remote"])
+    let empty = try BotGroupListing(["groups": []])
+    #expect(!empty.incomplete && empty.groups.isEmpty)
+    #expect(throws: BotGroupReadError.self) { try BotGroupListing(["groups": [["unexpected": true]]]) }
+    #expect(throws: BotGroupReadError.self) { try BotGroupListing([:]) }
   }
 
   @Test func retriesAnUnconfirmedSendByItsOriginalIdAndUsesTextForMentions() async throws {
@@ -129,9 +176,11 @@ import Testing
     #expect(ready != nil && ready?.groupIds == nil)
   }
 
-  @MainActor @Test func unsupportedGroupListingKeepsStandaloneBots() async {
+  @MainActor @Test(arguments: [false, true]) func unsupportedGroupListingKeepsStandaloneBots(advertised: Bool) async {
     let host = FakeHost { request, socket in
       switch request["method"]?.stringValue {
+      case "status.get":
+        socket.succeed(request, ["capabilities": advertised ? [.string(HostCapability.botGroups)] : []])
       case "bots.groups.list":
         socket.reply(["id": request["id"] ?? .null, "ok": false, "error": ["code": "method_not_found"]])
       case "bots.list":
@@ -147,8 +196,34 @@ import Testing
     let session = HostSession(host: PairedHost(name: "Synthetic desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
     session.start()
     await eventually("the old desktop's standalone bot") { session.bots.bots.first?.id == "solo" }
-    await eventually("the unsupported group probe") { host.seenRequests.contains { $0["method"] == "bots.groups.list" } }
+    await eventually("unsupported group listing") { session.botGroupListingState == .unavailable }
+    #expect(host.seenRequests.contains { $0["method"] == "bots.groups.list" } == advertised)
+    #expect(host.seenRequests.filter { $0["method"] == "status.get" }.count == 1)
     #expect(session.botGroups.isEmpty)
+    session.stop()
+  }
+
+  @MainActor @Test func foregroundRefreshUsesTheExistingStatusRead() async {
+    let host = FakeHost { request, socket in
+      switch request["method"]?.stringValue {
+      case "status.get": socket.succeed(request, ["capabilities": [.string(HostCapability.botGroups)]])
+      case "bots.groups.list": socket.succeed(request, ["groups": .array([Self.group])])
+      case "worktree.ps": socket.succeed(request, ["worktrees": []])
+      default: socket.succeed(request, [:])
+      }
+    }
+    let offer = PairingOffer(endpoint: "ws://host.test:6768", deviceToken: "token", publicKeyB64: host.publicKeyB64)
+    let session = HostSession(host: PairedHost(name: "Synthetic desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
+    session.setBotGroupsForeground(false)
+    session.start()
+    await eventually("the normal host status") { session.status?.supports(HostCapability.botGroups) == true }
+    #expect(session.botGroupListingState == .loading)
+    #expect(!host.seenRequests.contains { $0["method"] == "bots.groups.list" })
+    session.setBotGroupsForeground(true)
+    session.nudge()
+    await eventually("the foreground group list") { session.botGroupListingState == .ready(incomplete: false) }
+    #expect(session.botGroups.first?.id == "group")
+    #expect(host.seenRequests.filter { $0["method"] == "status.get" }.count == 1)
     session.stop()
   }
 }

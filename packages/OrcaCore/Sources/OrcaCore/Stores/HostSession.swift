@@ -18,6 +18,9 @@ public final class HostSession {
   /// The host's bots; empty on a host without them.
   public private(set) var bots = BotsListing()
   public private(set) var botGroups: [BotGroup] = []
+  public private(set) var botGroupListingState: BotGroupListingState = .loading
+  public private(set) var botGroupsForeground = true
+  private var groupStatusPending = true
   /// True until the first workspace list arrives.
   public private(set) var isLoading = true
   public private(set) var loadError: String?
@@ -33,7 +36,6 @@ public final class HostSession {
   @ObservationIgnored private var refreshQueued = false
   @ObservationIgnored private var groupRefreshTask: Task<Void, Never>?
   @ObservationIgnored private var groupRefreshQueued = false
-  @ObservationIgnored private var groupsUnavailableSince: Date?
   @ObservationIgnored private var groupObservers: [UUID: (String, AsyncStream<Void>.Continuation)] = [:]
 
   /// How often the list is read again even when no event asked for it.
@@ -115,6 +117,7 @@ public final class HostSession {
         let wasConnected = self.connectionState == .connected
         self.connectionState = state
         if state != .connected { self.hasLiveWorktrees = false }
+        if state == .authFailed { self.markBotGroupsUnavailable() }
         if state == .connected, !wasConnected {
           self.lastConnectedAt = Date()
           self.connected()
@@ -160,6 +163,7 @@ public final class HostSession {
     tasks = []
     refreshTask?.cancel()
     groupRefreshTask?.cancel()
+    markBotGroupsUnavailable()
     for (_, continuation) in groupObservers.values { continuation.finish() }
     groupObservers.removeAll()
     let connection = api.connection
@@ -173,6 +177,10 @@ public final class HostSession {
     scheduleRefresh()
     scheduleGroupRefresh()
     invalidateGroups()
+  }
+
+  public func setBotGroupsForeground(_ foreground: Bool) {
+    botGroupsForeground = foreground
   }
 
   /// Reads the workspace list now. Calls made while one read is running fold into a single follow-up.
@@ -206,15 +214,24 @@ public final class HostSession {
   }
 
   private func connected() {
+    groupStatusPending = true
+    if botGroups.isEmpty { botGroupListingState = .loading }
+    let connectedAt = lastConnectedAt
     let api = api
     tasks.append(Task { [weak self] in
-      if let status = try? await api.status() {
-        self?.status = status
+      let status = try? await api.status()
+      guard let self, !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { return }
+      if let status { self.status = status }
+      groupStatusPending = false
+      if let status, !status.supports(HostCapability.botGroups) {
+        markBotGroupsUnavailable()
+      } else {
+        if botGroupListingState == .unavailable { botGroupListingState = .loading }
+        scheduleGroupRefresh()
+        invalidateGroups()
       }
     })
     scheduleRefresh()
-    scheduleGroupRefresh()
-    invalidateGroups()
   }
 
   /// A room is visible while it holds this stream. Coalesce wake-ups while it reads.
@@ -225,38 +242,47 @@ public final class HostSession {
     continuation.onTermination = { [weak self] _ in
       Task { @MainActor in self?.groupObservers.removeValue(forKey: id) }
     }
-    if connectionState == .connected { continuation.yield() }
+    if canReadBotGroups { continuation.yield() }
     return stream
   }
 
   private func invalidateGroups(_ groupIds: Set<String>? = nil) {
-    guard connectionState == .connected else { return }
+    guard canReadBotGroups else { return }
     for (groupId, continuation) in groupObservers.values where groupIds?.contains(groupId) ?? true {
       continuation.yield()
     }
   }
 
+  public var canReadBotGroups: Bool {
+    botGroupsForeground && connectionState == .connected && !groupStatusPending && botGroupListingState != .unavailable
+  }
+
+  private func markBotGroupsUnavailable() {
+    botGroups = []
+    botGroupListingState = .unavailable
+  }
+
   private func scheduleGroupRefresh() {
-    guard connectionState == .connected, let connectedAt = lastConnectedAt, groupsUnavailableSince != connectedAt
-    else { return }
+    guard canReadBotGroups else { return }
     groupRefreshQueued = true
     guard groupRefreshTask == nil else { return }
     groupRefreshTask = Task { [weak self] in
       guard let self else { return }
       defer { groupRefreshTask = nil }
-      while groupRefreshQueued, !Task.isCancelled, connectionState == .connected, let connectedAt = lastConnectedAt {
+      while groupRefreshQueued, !Task.isCancelled, canReadBotGroups, let connectedAt = lastConnectedAt {
         groupRefreshQueued = false
         do {
-          let groups = try await api.botGroups()
+          let listing = try await api.botGroups()
           guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
-          if groups != botGroups { botGroups = groups }
-        } catch let error as RPCError where error.code == "method_not_found" {
+          if listing.groups != botGroups { botGroups = listing.groups }
+          botGroupListingState = .ready(incomplete: listing.incomplete)
+        } catch let error as RPCError where ["method_not_found", "forbidden"].contains(error.code) {
           guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
-          groupsUnavailableSince = connectedAt
-          botGroups = []
+          markBotGroupsUnavailable()
           break
         } catch {
-          // Keep the previous list if the host is temporarily unavailable. A hint or poll retries it.
+          guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
+          botGroupListingState = .failed
         }
       }
     }

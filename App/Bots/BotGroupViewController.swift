@@ -93,9 +93,13 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
 
   private func updateControls() {
     let connected = session.connectionState == .connected
-    composer.isEnabled = connected && history != nil
+    let unavailable = session.botGroupListingState == .unavailable || session.connectionState == .authFailed
+    if unavailable, history != nil { clearHistory() }
+    composer.isEnabled = session.canReadBotGroups && history != nil
     composer.isSending = sending
-    if !connected {
+    if unavailable {
+      status.text = String(localized: "bots.groups.roomUnavailable", defaultValue: "This group chat is unavailable.")
+    } else if !connected {
       status.text = String(localized: "bots.groups.offline", defaultValue: "Waiting for the desktop…")
     } else if let error = sendError ?? readError {
       status.text = error
@@ -120,7 +124,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
       self?.composer.insertMention("everyone")
     }])
     mention.accessibilityLabel = String(localized: "bots.groups.mention", defaultValue: "Mention a bot")
-    mention.isEnabled = connected && history != nil && !sending
+    mention.isEnabled = composer.isEnabled && !sending && (!mentions.isEmpty || memberIDs.isEmpty)
     var items = [mention]
     if room.threadId == nil, let threads = group.threads, !threads.isEmpty {
       let threadsItem = UIBarButtonItem(image: Lucide.list.image(size: 20), style: .plain, target: nil, action: nil)
@@ -142,7 +146,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   private func load(earlier: Bool = false) {
-    guard let connectedAt = session.lastConnectedAt, session.connectionState == .connected else {
+    guard let connectedAt = session.lastConnectedAt, session.canReadBotGroups else {
       table.refreshControl?.endRefreshing()
       return
     }
@@ -163,17 +167,20 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
         } else {
           next = try await api.botGroupHistory(room, retaining: previous)
         }
-        if let self, readId == id, session.connectionState == .connected, session.lastConnectedAt == connectedAt {
+        if let self, readId == id, session.connectionState == .connected, session.lastConnectedAt == connectedAt,
+          session.botGroupListingState != .unavailable
+        {
           readError = nil
           history = next
           group = next.group
           if let pending, next.messages.contains(where: { $0.id == pending.id.uuidString.lowercased() }) {
             acknowledge(pending.text)
           }
-          render(next)
+          render(next, followTail: !earlier)
         }
       } catch {
         if let self, readId == id, session.lastConnectedAt == connectedAt {
+          if let error = error as? RPCError, Self.roomUnavailable(error) { clearHistory() }
           readError = TasksViewController.message(error)
         }
       }
@@ -189,8 +196,24 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     }
   }
 
+  private static func roomUnavailable(_ error: RPCError) -> Bool {
+    if ["forbidden", "method_not_found", "not_found"].contains(error.code) { return true }
+    // The desktop currently sends these missing group and thread errors as runtime_error.
+    return error.code == "runtime_error" && ["Group not found.", "This thread is no longer in the group."].contains(error.message)
+  }
+
+  private func clearHistory() {
+    history = nil
+    pending = nil
+    sendError = nil
+    composer.clear()
+    lines = []
+    showsEarlier = false
+    table.reloadData()
+  }
+
   private func send(_ text: String) {
-    guard !sending, let history, session.connectionState == .connected else { return }
+    guard !sending, let history, session.canReadBotGroups else { return }
     let id = pending.flatMap { $0.text == text ? $0.id : nil } ?? UUID()
     pending = (id, text)
     sending = true
@@ -228,7 +251,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     if composer.text == text { composer.clear() }
   }
 
-  private func render(_ history: BotGroupHistory) {
+  private func render(_ history: BotGroupHistory, followTail: Bool) {
     let detached = Dictionary(grouping: history.replies, by: \.order.after)
     let detachedIDs = Set(history.replies.map(\.turn.operationId))
     let you = String(localized: "bots.groups.you", defaultValue: "You")
@@ -261,7 +284,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     table.reloadData()
     table.layoutIfNeeded()
     let first = showsEarlier ? 1 : 0
-    if wasAtEnd, let last = next.last, last.id != lastId {
+    if followTail, wasAtEnd, let last = next.last, last.id != lastId {
       table.scrollToRow(at: IndexPath(row: first + next.count - 1, section: 0), at: .bottom, animated: false)
     } else if let anchor, let anchorY, let index = next.firstIndex(where: { $0.id == anchor }) {
       let y = table.rectForRow(at: IndexPath(row: first + index, section: 0)).minY - anchorY

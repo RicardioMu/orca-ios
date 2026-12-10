@@ -32,6 +32,52 @@ public struct BotGroup: Decodable, Sendable, Equatable, Identifiable {
   public let latest: Latest?
 }
 
+public enum BotGroupListingState: Equatable, Sendable {
+  case loading
+  case unavailable
+  case ready(incomplete: Bool)
+  case failed
+}
+
+struct BotGroupListing {
+  let groups: [BotGroup]
+  let incomplete: Bool
+
+  init(_ value: JSONValue) throws {
+    guard let rows = value["groups"]?.arrayValue else { throw BotGroupReadError.inconsistentPage }
+    var groups: [BotGroup] = []
+    var skipped = false
+    for row in rows {
+      var fields = row.objectValue ?? [:]
+      // A malformed optional remote roster or thread entry must not hide a usable group.
+      for key in ["members", "remoteMembers", "threads"] {
+        if let entries = fields[key]?.arrayValue {
+          let usable = entries.filter { entry in
+            switch key {
+            case "members": return (try? entry.decode(BotGroup.Member.self)) != nil
+            case "remoteMembers": return (try? entry.decode(BotGroup.RemoteMember.self)) != nil
+            default: return (try? entry.decode(BotGroup.Thread.self)) != nil
+            }
+          }
+          if usable.count != entries.count { skipped = true }
+          fields[key] = .array(usable)
+        } else if key != "members", let entry = fields[key], !entry.isNull {
+          skipped = true
+          fields[key] = nil
+        }
+      }
+      guard let group = try? JSONValue.object(fields).decode(BotGroup.self), group.hostId == "local", !group.id.isEmpty else {
+        skipped = true
+        continue
+      }
+      groups.append(group)
+    }
+    guard !groups.isEmpty || rows.isEmpty else { throw BotGroupReadError.inconsistentPage }
+    self.groups = groups
+    incomplete = skipped
+  }
+}
+
 public struct BotGroupRoom: Sendable, Equatable {
   public let groupId: String
   public let threadId: String?
@@ -150,8 +196,11 @@ public struct BotGroupHistory: Sendable {
   /// Re-read the visible window from the newest page back. This also bridges a reconnect with
   /// more than one page of new posts and refreshes older posts whose replies arrived in the gap.
   static func recent(retaining previous: Self?, read: Read) async throws -> Self {
+    try await recent(retainingThrough: previous?.messages.first?.sequence, read: read)
+  }
+
+  private static func recent(retainingThrough retainedFirst: Int?, read: Read) async throws -> Self {
     let firstPage = try await read(nil, nil)
-    let retainedFirst = previous?.messages.first?.sequence
     var page = firstPage
     var byId = Dictionary(firstPage.messages.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     var skippedEarlier = false
@@ -176,7 +225,11 @@ public struct BotGroupHistory: Sendable {
   func earlier(read: Read) async throws -> Self {
     guard hasEarlier, let before = messages.first?.sequence else { return self }
     let page = try await read(before, nil)
-    guard page.group.revision == group.revision else { return try await Self.recent(retaining: self, read: read) }
+    guard page.group.revision == group.revision else {
+      // A roster change can rewrite old turns. Reload through the requested older page as well.
+      let boundary = page.messages.map(\.sequence).min() ?? before
+      return try await Self.recent(retainingThrough: boundary, read: read)
+    }
     let known = Set(messages.map(\.id))
     let loaded = page.messages.filter { !known.contains($0.id) }.sorted { $0.sequence < $1.sequence } + messages
     return Self(
@@ -226,10 +279,9 @@ struct BotGroupChange {
 }
 
 extension HostAPI {
-  func botGroups() async throws -> [BotGroup] {
-    struct Result: Decodable { let groups: [BotGroup] }
-    let result: Result = try await connection.request("bots.groups.list", [:]).decode()
-    return result.groups.filter { $0.hostId == "local" }
+  func botGroups() async throws -> BotGroupListing {
+    let result = try await connection.request("bots.groups.list", [:])
+    return try BotGroupListing(result)
   }
 
   public func botGroupHistory(_ room: BotGroupRoom, retaining history: BotGroupHistory?) async throws -> BotGroupHistory {

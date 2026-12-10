@@ -31,11 +31,13 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
   private enum RowKey: Hashable {
     case bot(BotKey)
     case group(hostId: UUID, groupId: String)
+    case groupStatus(UUID)
   }
 
   private enum Row {
     case bot(Bot, HostSession)
     case group(BotGroup, HostSession)
+    case groupStatus(String, HostSession)
   }
 
   private let model = AppModel.shared
@@ -104,6 +106,13 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
         content.imageProperties.tintColor = Palette.textSecondary
         cell.contentConfiguration = content
         cell.accessories = [.disclosureIndicator()]
+      case let .groupStatus(message, session):
+        var content = UIListContentConfiguration.subtitleCell()
+        content.text = message
+        content.secondaryText = session.name
+        content.textProperties.color = Palette.textSecondary
+        cell.contentConfiguration = content
+        cell.accessories = []
       }
       var background = UIBackgroundConfiguration.listCell()
       background.backgroundColor = Palette.bgBase
@@ -117,7 +126,8 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
   override func updateProperties() {
     super.updateProperties()
     let bots = BotDirectory.all(model).map { (RowKey.bot($0.key), Row.bot($0.bot, $0.session)) }
-    let listedGroups = model.orderedHosts.compactMap { model.session(for: $0.id) }.flatMap { session in
+    let sessions = model.orderedHosts.compactMap { model.session(for: $0.id) }
+    let listedGroups = sessions.flatMap { session in
       session.botGroups.map { (group: $0, session: session) }
     }
     let recentGroups = listedGroups.sorted {
@@ -126,7 +136,21 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
     let groups = recentGroups.map { group, session in
       (RowKey.group(hostId: session.host.id, groupId: group.id), Row.group(group, session))
     }
-    let all = groups + bots
+    let groupStatus = sessions.compactMap { session -> (RowKey, Row)? in
+      guard session.connectionState == .connected else { return nil }
+      let message: String
+      switch session.botGroupListingState {
+      case .loading:
+        message = String(localized: "bots.groups.loadingList", defaultValue: "Loading group chats…")
+      case .failed:
+        message = String(localized: "bots.groups.listFailed", defaultValue: "Couldn’t load group chats")
+      case .ready(incomplete: true):
+        message = String(localized: "bots.groups.listIncomplete", defaultValue: "Some group chat data couldn’t be loaded")
+      case .unavailable, .ready(incomplete: false): return nil
+      }
+      return (.groupStatus(session.host.id), .groupStatus(message, session))
+    }
+    let all = groups + groupStatus + bots
     rows = Dictionary(all, uniquingKeysWith: { first, _ in first })
     var seen = Set<RowKey>()
     let keys = all.map(\.0).filter { seen.insert($0).inserted }
@@ -154,6 +178,8 @@ final class BotsViewController: UIViewController, UICollectionViewDelegate {
       BotDirectory.open(bot, in: session, from: navigationController)
     case let .group(group, session):
       navigationController?.pushViewController(BotGroupViewController(session: session, group: group), animated: true)
+    case .groupStatus:
+      break
     }
   }
 }

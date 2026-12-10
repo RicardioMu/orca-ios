@@ -25060,6 +25060,52 @@
         }
       }
     },
+    "bots.groups.listFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load group chats"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载群聊"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法載入群聊"
+          }
+        }
+      }
+    },
+    "bots.groups.listIncomplete": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some group chat data couldn’t be loaded"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分群聊数据无法加载"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分群聊資料無法載入"
+          }
+        }
+      }
+    },
     "bots.groups.loading": {
       "extractionState": "manual",
       "localizations": {
@@ -25079,6 +25125,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在載入訊息…"
+          }
+        }
+      }
+    },
+    "bots.groups.loadingList": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading group chats…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载群聊…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在載入群聊…"
           }
         }
       }
@@ -25813,6 +25882,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "回复 %1$@"
+          }
+        }
+      }
+    },
+    "bots.groups.roomUnavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This group chat is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此群聊不可用。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此群聊無法使用。"
           }
         }
       }

@@ -71,6 +71,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
   /// Keeps the connections a little after leaving, so Live Activities get the agent's next steps.
   func sceneDidEnterBackground(_ scene: UIScene) {
+    AppModel.shared.setBotGroupsForeground(false)
     background = UIApplication.shared.beginBackgroundTask(withName: "orca.liveActivities") { [weak self] in
       guard let self else { return }
       UIApplication.shared.endBackgroundTask(self.background)
@@ -96,6 +97,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
   func sceneDidBecomeActive(_ scene: UIScene) {
     PiPCenter.shared.appBecameActive()
+    AppModel.shared.setBotGroupsForeground(true)
     AppModel.shared.nudgeAll()
   }
 
