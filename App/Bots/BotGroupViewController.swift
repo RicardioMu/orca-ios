@@ -28,19 +28,16 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private var resolvingPath = false
   #if DEBUG && targetEnvironment(simulator)
   private var preview = false
+  private var previewOpensKeyboard = false
 
   func showPreview(messages: [BotGroupMessage], keyboard: Bool, atTop: Bool) {
     preview = true
+    previewOpensKeyboard = keyboard
     loadViewIfNeeded()
     status.isHidden = true
     composer.setGroupSendState(available: true, sending: false)
     followsTail = !atTop
     reloadRows(BotGroupTranscriptRow.rows(messages: messages, replies: []), earlier: true, followTail: !atTop)
-    if keyboard {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-        self?.composer.setText("@Avery ")
-      }
-    }
   }
   #endif
 
@@ -48,6 +45,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private let status = TextLabel(size: 14, color: Palette.textSecondary, alignment: .center)
   private let composer = ChatComposerView(
     groupPlaceholder: String(localized: "bots.groups.messagePlaceholder", defaultValue: "Message the group…"))
+  private let input = UIStackView()
   private let suggestions = ChatSuggestionPanel()
   private let toBottom = UIButton(configuration: .glass())
   private let dim = UIView()
@@ -81,16 +79,19 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     status.numberOfLines = 0
     status.font = .preferredFont(forTextStyle: .footnote)
     status.adjustsFontForContentSizeCategory = true
-    let stack = UIStackView(arrangedSubviews: [table, status, composer])
-    stack.axis = .vertical
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(stack)
+    table.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(table)
+    input.addArrangedSubview(status)
+    input.addArrangedSubview(composer)
+    input.axis = .vertical
+    input.translatesAutoresizingMaskIntoConstraints = false
     dim.backgroundColor = .black
     dim.alpha = 0
     dim.isUserInteractionEnabled = false
     dim.translatesAutoresizingMaskIntoConstraints = false
     // Under the composer but over the transcript while using its full-screen editor.
     table.addSubview(dim)
+    view.addSubview(input)
     view.addSubview(toBottom)
     view.addSubview(suggestions)
     toBottom.configuration?.image = UIImage(systemName: "arrow.down")
@@ -103,18 +104,22 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
       self?.scrollToBottom(animated: !UIAccessibility.isReduceMotionEnabled)
     }, for: .primaryActionTriggered)
     NSLayoutConstraint.activate([
-      stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-      stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-      stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-      stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+      table.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      table.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+      table.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+      table.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+      input.topAnchor.constraint(greaterThanOrEqualTo: table.topAnchor),
+      input.leadingAnchor.constraint(equalTo: table.leadingAnchor),
+      input.trailingAnchor.constraint(equalTo: table.trailingAnchor),
+      input.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
       dim.topAnchor.constraint(equalTo: table.frameLayoutGuide.topAnchor),
       dim.leadingAnchor.constraint(equalTo: table.frameLayoutGuide.leadingAnchor),
       dim.trailingAnchor.constraint(equalTo: table.frameLayoutGuide.trailingAnchor),
       dim.bottomAnchor.constraint(equalTo: table.frameLayoutGuide.bottomAnchor),
-      toBottom.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -Spacing.sm),
-      toBottom.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -Spacing.lg),
-      suggestions.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
-      suggestions.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+      toBottom.bottomAnchor.constraint(equalTo: input.topAnchor, constant: -Spacing.sm),
+      toBottom.trailingAnchor.constraint(equalTo: table.trailingAnchor, constant: -Spacing.lg),
+      suggestions.leadingAnchor.constraint(equalTo: input.leadingAnchor),
+      suggestions.trailingAnchor.constraint(equalTo: input.trailingAnchor),
       suggestions.bottomAnchor.constraint(equalTo: composer.topAnchor),
     ])
     view.keyboardLayoutGuide.usesBottomSafeArea = true
@@ -129,6 +134,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
       return room - (composer.bounds.height - composer.textView.bounds.height)
     }
     composer.onFullScreen = { [weak self] progress in self?.dim.alpha = 0.22 * progress }
+    composer.onHeightChange = { [weak self] in self?.view.setNeedsLayout() }
     composer.onToken = { [weak self] token in self?.updateMentionSuggestions(token) }
     suggestions.onPick = { [weak self] row in
       guard let self, let mentionToken else { return }
@@ -144,12 +150,26 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
     let width = table.bounds.width
+    // As in single chat, keep the viewport stable and inset the rows above the input.
+    let bottom = max(0, table.frame.maxY - input.frame.minY + Spacing.sm)
+    let insetChanged = abs(table.contentInset.bottom - bottom) > 0.5
+    let previousOffset = table.contentOffset.y
+    if insetChanged {
+      table.contentInset.bottom = bottom
+      table.verticalScrollIndicatorInsets.bottom = bottom
+    }
     if width > 0, abs(width - measuredWidth) > 0.5 {
       measuredWidth = width
       reloadRows(followTail: true)
-    } else if followsTail, lastTableHeight != table.bounds.height {
-      // Keep the latest message above the growing composer and the keyboard.
-      scrollToBottom(animated: false)
+    } else if insetChanged || lastTableHeight != table.bounds.height {
+      if followsTail {
+        scrollToBottom(animated: false)
+      } else if !table.isDragging, !table.isDecelerating {
+        // A stationary reader keeps the same row and pixel offset unless the new end is nearer.
+        table.layoutIfNeeded()
+        table.contentOffset.y = min(max(previousOffset, -table.adjustedContentInset.top), bottomOffset)
+      }
+      updateBottomControl()
     }
     lastTableHeight = table.bounds.height
   }
@@ -170,6 +190,19 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     updates = Task { [weak self] in
       for await _ in invalidations { self?.load() }
     }
+  }
+
+  override func viewDidAppear(_ animated: Bool) {
+    super.viewDidAppear(animated)
+    if followsTail { scrollToBottom(animated: false) }
+    #if DEBUG && targetEnvironment(simulator)
+    if previewOpensKeyboard {
+      previewOpensKeyboard = false
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        self?.composer.setText("@Avery ")
+      }
+    }
+    #endif
   }
 
   override func viewDidDisappear(_ animated: Bool) {
@@ -409,12 +442,16 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
 
   private func scrollToBottom(animated: Bool) {
     guard !lines.isEmpty, table.bounds.height > 0 else { return }
-    table.setContentOffset(CGPoint(x: table.contentOffset.x, y: bottomOffset), animated: animated)
+    guard animated || (!table.isDragging && !table.isDecelerating) else { return }
+    table.layoutIfNeeded()
+    let target = bottomOffset
+    guard abs(table.contentOffset.y - target) > 0.5 else { return }
+    table.setContentOffset(CGPoint(x: table.contentOffset.x, y: target), animated: animated)
   }
 
   func scrollViewDidScroll(_ scrollView: UIScrollView) {
     guard !updatingRows else { return }
-    if table.isTracking || table.isDecelerating { followsTail = bottomOffset - table.contentOffset.y <= 48 }
+    if table.isDragging || table.isDecelerating { followsTail = bottomOffset - table.contentOffset.y <= 48 }
     updateBottomControl()
   }
 
