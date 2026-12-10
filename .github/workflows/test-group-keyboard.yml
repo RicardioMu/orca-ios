@@ -1,0 +1,91 @@
+name: Capture synthetic Orca iOS group screenshots
+
+on:
+  push:
+    branches: ['test/group-keyboard-f36fedd-20261210']
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_SHA: 'f36fedd015d5ff9c9ffb9c933869fc34d7b32a7f'
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  screenshots:
+    name: Capture synthetic iPhone screenshots
+    if: github.repository_id == 1491099893
+    runs-on: xcode-27
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Verify source checkout
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Build Debug simulator preview
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/group-preview"
+          xcodegen --quiet
+          xcodebuild -project Orca.xcodeproj -scheme Orca -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/preview-build" -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO build 2>&1 | tee "$RUNNER_TEMP/group-preview/build.log" | xcbeautify --renderer github-actions
+      - name: Boot simulator and capture room
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/group-preview"
+          exec > >(tee -a "$output/simulator.log") 2>&1
+          xcrun simctl list devices available -j > "$output/devices.json"
+          udid="$(python3 - "$output/devices.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as stream:
+              runtimes = json.load(stream)["devices"]
+          devices = [device for runtime, entries in runtimes.items() if ".iOS-" in runtime
+                     for device in entries if device["name"] == "iPhone 17e" and device["isAvailable"]]
+          if not devices:
+              raise SystemExit("No available iPhone 17e simulator in the xcode-27 image")
+          print(devices[0]["udid"])
+          PY
+          )"
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
+          xcrun simctl bootstatus "$udid" -b
+          app="$RUNNER_TEMP/preview-build/Build/Products/Debug-iphonesimulator/Orca.app"
+          xcrun simctl install "$udid" "$app"
+          bundle=com.thm.orcaios
+          # Disable or dismiss the fresh simulator's first-use swipe typing education before gathering evidence.
+          xcrun simctl spawn "$udid" defaults write -g KeyboardContinuousPathEnabled -bool false || true
+          xcrun simctl spawn "$udid" defaults write -g KeyboardShowContinuousPathIntroduction -bool false || true
+          xcrun simctl spawn "$udid" defaults write -g KeyboardContinuousPathIntroductionShown -bool true || true
+          xcrun simctl launch "$udid" "$bundle" --preview-bot-group --preview-group-keyboard
+          sleep 10
+          xcrun simctl terminate "$udid" "$bundle"
+          capture() {
+            local appearance="$1" section="$2"
+            shift 2
+            xcrun simctl terminate "$udid" "$bundle" >/dev/null 2>&1 || true
+            xcrun simctl ui "$udid" appearance "$appearance"
+            xcrun simctl launch "$udid" "$bundle" --preview-bot-group "$@"
+            sleep 6
+            xcrun simctl io "$udid" screenshot "$output/group-$appearance-$section.png"
+          }
+          capture light top --preview-group-top
+          capture dark top --preview-group-top
+          capture light keyboard --preview-group-keyboard
+          capture dark keyboard --preview-group-keyboard
+          capture light history-keyboard --preview-group-top --preview-group-keyboard
+          capture dark history-keyboard --preview-group-top --preview-group-keyboard
+      - name: Upload screenshots and diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Orca-iOS-f36fedd-iPhone17e-keyboard
+          path: ${{ runner.temp }}/group-preview/
+          if-no-files-found: warn
+          retention-days: 14
