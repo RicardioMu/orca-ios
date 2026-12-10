@@ -3,17 +3,11 @@ import UIKit
 
 /// A room is tied to the paired host that listed it, including when another host has the same group ID.
 final class BotGroupViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
-  private struct Line: Equatable {
-    let id: String
-    let author: String
-    let body: String
-  }
-
   private let session: HostSession
   private let room: BotGroupRoom
   private var group: BotGroup
   private var history: BotGroupHistory?
-  private var lines: [Line] = []
+  private var lines: [BotGroupTranscriptRow] = []
   private var updates: Task<Void, Never>?
   private var readTask: Task<Void, Never>?
   private var readId: UUID?
@@ -23,13 +17,40 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private var pending: (id: UUID, text: String)?
   private var sending = false
   private var showsEarlier = false
+  private var followsTail = true
+  private var updatingRows = false
+  private var measuredWidth: CGFloat = 0
+  private var measuredHeights: [String: CGFloat] = [:]
+  private var sizingCells: [BotGroupTranscriptCell.Kind: BotGroupTranscriptCell] = [:]
+  private var renderedBots: [Bot] = []
+  private var mentionToken: ComposerToken?
+  private let links = ChatLinkHandler()
+  private var resolvingPath = false
+  #if DEBUG && targetEnvironment(simulator)
+  private var preview = false
+
+  func showPreview(messages: [BotGroupMessage], keyboard: Bool, atTop: Bool) {
+    preview = true
+    loadViewIfNeeded()
+    status.isHidden = true
+    composer.setGroupSendState(available: true, sending: false)
+    followsTail = !atTop
+    reloadRows(BotGroupTranscriptRow.rows(messages: messages, replies: []), earlier: true, followTail: !atTop)
+    if keyboard {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        self?.composer.setText("@Avery ")
+      }
+    }
+  }
+  #endif
 
   private let table = UITableView(frame: .zero, style: .plain)
   private let status = TextLabel(size: 14, color: Palette.textSecondary, alignment: .center)
-  private let composer = BotMessageComposer(
-    prompt: String(localized: "bots.groups.messagePlaceholder", defaultValue: "Message the group…"),
-    fieldLabel: String(localized: "bots.groups.message", defaultValue: "Message"),
-    sendLabel: String(localized: "session.queuedMessageCardRow.send", defaultValue: "Send"))
+  private let composer = ChatComposerView(
+    groupPlaceholder: String(localized: "bots.groups.messagePlaceholder", defaultValue: "Message the group…"))
+  private let suggestions = ChatSuggestionPanel()
+  private let toBottom = UIButton(configuration: .glass())
+  private let dim = UIView()
 
   init(session: HostSession, group: BotGroup, threadId: String? = nil) {
     self.session = session
@@ -48,7 +69,14 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     table.dataSource = self
     table.delegate = self
     table.keyboardDismissMode = .interactive
-    table.register(UITableViewCell.self, forCellReuseIdentifier: "line")
+    table.separatorStyle = .none
+    table.estimatedRowHeight = 0
+    table.contentInsetAdjustmentBehavior = .never
+    table.alwaysBounceVertical = true
+    table.register(UITableViewCell.self, forCellReuseIdentifier: "earlier")
+    for kind in BotGroupTranscriptCell.Kind.allCases {
+      table.register(BotGroupTranscriptCell.self, forCellReuseIdentifier: kind.rawValue)
+    }
     table.refreshControl = UIRefreshControl(frame: .zero, primaryAction: UIAction { [weak self] _ in self?.load() })
     status.numberOfLines = 0
     status.font = .preferredFont(forTextStyle: .footnote)
@@ -57,18 +85,87 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     stack.axis = .vertical
     stack.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(stack)
+    dim.backgroundColor = .black
+    dim.alpha = 0
+    dim.isUserInteractionEnabled = false
+    dim.translatesAutoresizingMaskIntoConstraints = false
+    // Under the composer but over the transcript while using its full-screen editor.
+    table.addSubview(dim)
+    view.addSubview(toBottom)
+    view.addSubview(suggestions)
+    toBottom.configuration?.image = UIImage(systemName: "arrow.down")
+    toBottom.configuration?.cornerStyle = .capsule
+    toBottom.accessibilityLabel = String(localized: "chat.scrollToBottom", defaultValue: "Scroll to bottom")
+    toBottom.translatesAutoresizingMaskIntoConstraints = false
+    toBottom.isHidden = true
+    toBottom.addAction(UIAction { [weak self] _ in
+      self?.followsTail = true
+      self?.scrollToBottom(animated: !UIAccessibility.isReduceMotionEnabled)
+    }, for: .primaryActionTriggered)
     NSLayoutConstraint.activate([
       stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
       stack.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
       stack.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
       stack.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+      dim.topAnchor.constraint(equalTo: table.frameLayoutGuide.topAnchor),
+      dim.leadingAnchor.constraint(equalTo: table.frameLayoutGuide.leadingAnchor),
+      dim.trailingAnchor.constraint(equalTo: table.frameLayoutGuide.trailingAnchor),
+      dim.bottomAnchor.constraint(equalTo: table.frameLayoutGuide.bottomAnchor),
+      toBottom.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -Spacing.sm),
+      toBottom.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -Spacing.lg),
+      suggestions.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
+      suggestions.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
+      suggestions.bottomAnchor.constraint(equalTo: composer.topAnchor),
     ])
-    composer.onSend = { [weak self] text in self?.send(text) }
+    view.keyboardLayoutGuide.usesBottomSafeArea = true
+    composer.onSend = { [weak self] text, _, _ in self?.send(text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    composer.onError = { [weak self] error in
+      self?.sendError = error
+      self?.updateControls()
+    }
+    composer.fullTextHeight = { [weak self] in
+      guard let self else { return 0 }
+      let room = view.keyboardLayoutGuide.layoutFrame.minY - view.safeAreaInsets.top - Spacing.md
+      return room - (composer.bounds.height - composer.textView.bounds.height)
+    }
+    composer.onFullScreen = { [weak self] progress in self?.dim.alpha = 0.22 * progress }
+    composer.onToken = { [weak self] token in self?.updateMentionSuggestions(token) }
+    suggestions.onPick = { [weak self] row in
+      guard let self, let mentionToken else { return }
+      composer.complete(mentionToken, with: row.insert)
+    }
+    NotificationCenter.default.addObserver(self, selector: #selector(chatTextChanged), name: ChatTextSettings.changed, object: nil)
+    registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: BotGroupViewController, _) in
+      controller.chatTextChanged()
+    }
     updateControls()
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    let width = table.bounds.width
+    if width > 0, abs(width - measuredWidth) > 0.5 {
+      measuredWidth = width
+      reloadRows(followTail: true)
+    } else if followsTail, lastTableHeight != table.bounds.height {
+      // Keep the latest message above the growing composer and the keyboard.
+      scrollToBottom(animated: false)
+    }
+    lastTableHeight = table.bounds.height
+  }
+
+  private var lastTableHeight: CGFloat = 0
+
+  @objc private func chatTextChanged() {
+    guard isViewLoaded else { return }
+    reloadRows(followTail: true)
   }
 
   override func viewWillAppear(_ animated: Bool) {
     super.viewWillAppear(animated)
+    #if DEBUG && targetEnvironment(simulator)
+    if preview { return }
+    #endif
     let invalidations = session.botGroupUpdates(groupId: room.groupId)
     updates = Task { [weak self] in
       for await _ in invalidations { self?.load() }
@@ -92,11 +189,13 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   private func updateControls() {
+    #if DEBUG && targetEnvironment(simulator)
+    if preview { return }
+    #endif
     let connected = session.connectionState == .connected
     let unavailable = session.botGroupListingState == .unavailable || session.connectionState == .authFailed
     if unavailable, history != nil { clearHistory() }
-    composer.isEnabled = session.canReadBotGroups && history != nil
-    composer.isSending = sending
+    composer.setGroupSendState(available: session.canReadBotGroups && history != nil, sending: sending)
     if unavailable {
       status.text = String(localized: "bots.groups.roomUnavailable", defaultValue: "This group chat is unavailable.")
     } else if !connected {
@@ -112,20 +211,19 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
 
     let selectedThread = group.threads?.first { $0.id == room.threadId }
     title = selectedThread.map(threadTitle) ?? group.name
-    let memberIDs = Set(group.members.map(\.botId))
-    let local = session.bots.bots.filter { memberIDs.contains($0.id) }.map { ($0.name, nil as String?) }
-    let remote = (group.remoteMembers ?? []).map { ($0.name, Optional($0.computer)) }
-    let mentions = (local + remote).sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }.map {
-      name, computer in
-      UIAction(title: name, subtitle: computer) { [weak self] _ in self?.composer.insertMention(name) }
+    let bots = session.bots.bots
+    if bots != renderedBots {
+      renderedBots = bots
+      if !lines.isEmpty { reloadRows(followTail: true) }
     }
-    let mention = UIBarButtonItem(image: Lucide.atSign.image(size: 20), style: .plain, target: nil, action: nil)
-    mention.menu = UIMenu(children: mentions + [UIAction(title: "@everyone") { [weak self] _ in
-      self?.composer.insertMention("everyone")
-    }])
-    mention.accessibilityLabel = String(localized: "bots.groups.mention", defaultValue: "Mention a bot")
-    mention.isEnabled = composer.isEnabled && !sending && (!mentions.isEmpty || memberIDs.isEmpty)
-    var items = [mention]
+    let mentions = mentionChoices
+    composer.setMentionMenu(unavailable || mentions.isEmpty ? nil : UIMenu(children: mentions.map { choice in
+      UIAction(title: choice.title, subtitle: choice.detail, image: choice.icon.image(size: 16)) { [weak self] _ in
+        self?.composer.insertMention(String(choice.insert.dropFirst()))
+      }
+    }))
+    updateMentionSuggestions(mentionToken)
+    var items: [UIBarButtonItem] = []
     if room.threadId == nil, let threads = group.threads, !threads.isEmpty {
       let threadsItem = UIBarButtonItem(image: Lucide.list.image(size: 20), style: .plain, target: nil, action: nil)
       threadsItem.menu = UIMenu(children: threads.map { thread in
@@ -139,6 +237,25 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
       items.append(threadsItem)
     }
     navigationItem.rightBarButtonItems = items
+  }
+
+  private var mentionChoices: [ChatSuggestionPanel.Row] {
+    let memberIDs = Set(group.members.map(\.botId))
+    let local = renderedBots.filter { memberIDs.contains($0.id) }.map { ($0.name, nil as String?) }
+    let remote = (group.remoteMembers ?? []).map { ($0.name, Optional($0.computer)) }
+    let members = (local + remote).sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
+    guard !memberIDs.isEmpty || !members.isEmpty else { return [] }
+    return members.map { name, computer in
+      ChatSuggestionPanel.Row(icon: .bot, title: name, detail: computer, insert: "@" + name)
+    } + [ChatSuggestionPanel.Row(icon: .users, title: "@everyone", detail: nil, insert: "@everyone")]
+  }
+
+  private func updateMentionSuggestions(_ token: ComposerToken?) {
+    mentionToken = token
+    guard !sending, session.botGroupListingState != .unavailable, composer.textView.isFirstResponder,
+      case let .file(query, _)? = token
+    else { return suggestions.show([]) }
+    suggestions.show(mentionChoices.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) })
   }
 
   private func threadTitle(_ thread: BotGroup.Thread) -> String {
@@ -206,10 +323,9 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     history = nil
     pending = nil
     sendError = nil
-    composer.clear()
-    lines = []
-    showsEarlier = false
-    table.reloadData()
+    composer.restore(text: "", attachments: [])
+    suggestions.show([])
+    reloadRows([], earlier: false, followTail: false)
   }
 
   private func send(_ text: String) {
@@ -248,59 +364,62 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private func acknowledge(_ text: String) {
     pending = nil
     sendError = nil
-    if composer.text == text { composer.clear() }
+    if composer.draftText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+      composer.restore(text: "", attachments: [])
+      updateMentionSuggestions(nil)
+    }
   }
 
   private func render(_ history: BotGroupHistory, followTail: Bool) {
-    let detached = Dictionary(grouping: history.replies, by: \.order.after)
-    let detachedIDs = Set(history.replies.map(\.turn.operationId))
-    let you = String(localized: "bots.groups.you", defaultValue: "You")
-    let next = history.messages.flatMap { message in
-      let body = ([message.text] + (message.images ?? []).map(\.name)).filter { !$0.isEmpty }.joined(separator: "\n")
-      var rows: [Line] = []
-      if !body.isEmpty {
-        let author = message.author.kind == "owner" ? you : message.author.name ?? group.name
-        rows.append(Line(id: "post:\(message.id)", author: author, body: body))
-      }
-      rows += message.turns.filter { !detachedIDs.contains($0.operationId) }.compactMap(turnLine)
-      rows += (message.remoteAsks ?? []).compactMap { ask in
-        guard let body = ask.reply?.text ?? ask.error, !body.isEmpty else { return nil }
-        return Line(id: "remote:\(ask.requestId)", author: ask.name, body: body)
-      }
-      rows += (detached[message.sequence] ?? []).compactMap { turnLine($0.turn) }
-      return rows
-    }
+    let next = BotGroupTranscriptRow.rows(messages: history.messages, replies: history.replies)
     guard next != lines || history.hasEarlier != showsEarlier else { return }
+    reloadRows(next, earlier: history.hasEarlier, followTail: followTail)
+  }
+
+  private func reloadRows(_ next: [BotGroupTranscriptRow]? = nil, earlier: Bool? = nil, followTail: Bool) {
+    guard !updatingRows else { return }
+    updatingRows = true
+    defer {
+      updatingRows = false
+      updateBottomControl()
+    }
     let visible = table.indexPathsForVisibleRows?.sorted().first { $0.row >= (showsEarlier ? 1 : 0) }
     let anchor = visible.flatMap { path -> String? in
       let index = path.row - (showsEarlier ? 1 : 0)
       return lines.indices.contains(index) ? lines[index].id : nil
     }
     let anchorY = visible.map { table.rectForRow(at: $0).minY - table.contentOffset.y }
-    let wasAtEnd = lines.isEmpty || table.contentSize.height - table.bounds.maxY <= 48
-    let lastId = lines.last?.id
-    lines = next
-    showsEarlier = history.hasEarlier
+    if let next { lines = next }
+    if let earlier { showsEarlier = earlier }
+    measuredHeights.removeAll()
     table.reloadData()
     table.layoutIfNeeded()
     let first = showsEarlier ? 1 : 0
-    if followTail, wasAtEnd, let last = next.last, last.id != lastId {
-      table.scrollToRow(at: IndexPath(row: first + next.count - 1, section: 0), at: .bottom, animated: false)
-    } else if let anchor, let anchorY, let index = next.firstIndex(where: { $0.id == anchor }) {
+    if followTail, followsTail {
+      scrollToBottom(animated: false)
+    } else if let anchor, let anchorY, let index = lines.firstIndex(where: { $0.id == anchor }) {
       let y = table.rectForRow(at: IndexPath(row: first + index, section: 0)).minY - anchorY
-      let paddedTop = -table.adjustedContentInset.top
-      let paddedBottom = table.contentSize.height - table.bounds.height + table.adjustedContentInset.bottom
-      table.contentOffset.y = min(max(y, paddedTop), max(paddedTop, paddedBottom))
+      table.contentOffset.y = min(max(y, -table.adjustedContentInset.top), bottomOffset)
     }
   }
 
-  private func turnLine(_ turn: BotGroupMessage.Turn) -> Line? {
-    var parts = [turn.reply, turn.error].compactMap { $0 }.filter { !$0.isEmpty }
-    if let answer = turn.answer, !answer.isEmpty, !parts.contains(where: { $0.contains(answer) }) {
-      parts.append(answer)
-    }
-    guard !parts.isEmpty else { return nil }
-    return Line(id: "turn:\(turn.operationId)", author: turn.botName, body: parts.joined(separator: "\n\n"))
+  private var bottomOffset: CGFloat {
+    max(-table.adjustedContentInset.top, table.contentSize.height - table.bounds.height + table.adjustedContentInset.bottom)
+  }
+
+  private func scrollToBottom(animated: Bool) {
+    guard !lines.isEmpty, table.bounds.height > 0 else { return }
+    table.setContentOffset(CGPoint(x: table.contentOffset.x, y: bottomOffset), animated: animated)
+  }
+
+  func scrollViewDidScroll(_ scrollView: UIScrollView) {
+    guard !updatingRows else { return }
+    if table.isTracking || table.isDecelerating { followsTail = bottomOffset - table.contentOffset.y <= 48 }
+    updateBottomControl()
+  }
+
+  private func updateBottomControl() {
+    toBottom.isHidden = bottomOffset - table.contentOffset.y <= 48
   }
 
   func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
@@ -308,26 +427,95 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
-    let cell = tableView.dequeueReusableCell(withIdentifier: "line", for: indexPath)
-    var content = UIListContentConfiguration.subtitleCell()
     if showsEarlier, indexPath.row == 0 {
+      let cell = tableView.dequeueReusableCell(withIdentifier: "earlier", for: indexPath)
+      var content = UIListContentConfiguration.cell()
       content.text = String(localized: "bots.groups.loadEarlierMessages", defaultValue: "Load earlier messages")
       content.textProperties.color = Palette.accentBlue
+      content.textProperties.numberOfLines = 0
       cell.selectionStyle = .default
-    } else {
-      let line = lines[indexPath.row - (showsEarlier ? 1 : 0)]
-      content.text = line.author
-      content.textProperties.font = .preferredFont(forTextStyle: .footnote)
-      content.textProperties.color = Palette.textSecondary
-      content.secondaryText = line.body
-      content.secondaryTextProperties.font = .preferredFont(forTextStyle: .body)
-      content.secondaryTextProperties.color = Palette.textPrimary
-      content.secondaryTextProperties.numberOfLines = 0
-      cell.selectionStyle = .none
+      cell.contentConfiguration = content
+      cell.backgroundColor = .clear
+      return cell
     }
-    cell.contentConfiguration = content
-    cell.backgroundColor = Palette.bgBase
+    let index = indexPath.row - (showsEarlier ? 1 : 0)
+    let row = lines[index]
+    let kind = BotGroupTranscriptCell.Kind(row.content)
+    let cell = tableView.dequeueReusableCell(withIdentifier: kind.rawValue, for: indexPath) as! BotGroupTranscriptCell
+    configure(cell, row: row, index: index, measuring: false)
     return cell
+  }
+
+  func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+    if showsEarlier, indexPath.row == 0 { return UITableView.automaticDimension }
+    let index = indexPath.row - (showsEarlier ? 1 : 0)
+    let row = lines[index]
+    guard table.bounds.width > 0 else { return 44 }
+    if let height = measuredHeights[row.id] { return height }
+    let kind = BotGroupTranscriptCell.Kind(row.content)
+    let sizing = sizingCells[kind] ?? BotGroupTranscriptCell(style: .default, reuseIdentifier: kind.rawValue)
+    sizingCells[kind] = sizing
+    configure(sizing, row: row, index: index, measuring: true)
+    let width = table.bounds.width
+    let height = ceil(sizing.contentView.systemLayoutSizeFitting(
+      CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+      withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel).height)
+    measuredHeights[row.id] = max(1, height)
+    return max(1, height)
+  }
+
+  private func configure(_ cell: BotGroupTranscriptCell, row: BotGroupTranscriptRow, index: Int, measuring: Bool) {
+    var bot: Bot?
+    var remote = false
+    if case let .reply(_, _, botID, _, fromRemote) = row.content {
+      remote = fromRemote
+      if !remote, let botID { bot = renderedBots.first { $0.id == botID } }
+    }
+    let senderWorktree = bot?.homeWorktreeId
+    let previous = index > 0 ? lines[index - 1] : nil
+    let scale = UIFontMetrics(forTextStyle: .body).scaledValue(for: 17, compatibleWith: traitCollection) / 17
+    cell.configure(
+      row, width: table.bounds.width, showsAuthor: !row.continues(previous), bot: bot, scale: scale, measuring: measuring,
+      openURL: measuring ? nil : { [weak self, weak cell] url in
+        guard let self else { return }
+        links.open(url, from: self, anchor: cell ?? view, onItem: { [weak self] reference in
+          guard let self else { return }
+          if remote || session.connectionState != .connected { ChatLinkHandler.showUnavailable(from: self) }
+          else { ChatLinkHandler.openBotItem(reference, session: session, from: self) }
+        })
+      }, openPath: measuring ? nil : { [weak self] path in
+        guard let self else { return }
+        if remote { ChatLinkHandler.showUnavailable(from: self) }
+        else { openPath(path, from: senderWorktree) }
+      }, scrollToTop: measuring ? nil : { [weak self] in
+        guard let self, let current = lines.firstIndex(where: { $0.id == row.id }) else { return }
+        followsTail = false
+        table.scrollToRow(at: IndexPath(row: current + (showsEarlier ? 1 : 0), section: 0), at: .top, animated: !UIAccessibility.isReduceMotionEnabled)
+      })
+  }
+
+  private func openPath(_ path: String, from sender: String?) {
+    guard !resolvingPath, session.connectionState == .connected else { return }
+    let worktree = sender ?? group.folderWorkspaceId.map { "folder:\($0)" }
+    guard let worktree else { return ChatLinkHandler.showUnavailable(from: self) }
+    resolvingPath = true
+    let session = session
+    Task { [weak self] in
+      let found = try? await session.api.resolvePath(worktreeId: worktree, pathText: path)
+      guard let self else { return }
+      resolvingPath = false
+      guard viewIfLoaded?.window != nil else { return }
+      switch found {
+      case let .worktree(id, relative, false):
+        navigationController?.pushViewController(FilePreviewViewController(session: session, worktreeId: id, path: relative), animated: true)
+      case let .worktree(id, _, true):
+        navigationController?.pushViewController(FileExplorerViewController(session: session, worktreeId: id), animated: true)
+      case .absolute(let grant):
+        navigationController?.pushViewController(
+          FilePreviewViewController(session: session, worktreeId: worktree, path: grant.absolutePath, artifact: grant), animated: true)
+      case nil: ChatLinkHandler.showUnavailable(from: self)
+      }
+    }
   }
 
   func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {

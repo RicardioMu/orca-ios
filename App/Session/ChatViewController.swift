@@ -1,7 +1,6 @@
 import TipKit
 import OrcaCore
 import PhotosUI
-import SafariServices
 import UIKit
 import UniformTypeIdentifiers
 
@@ -49,11 +48,12 @@ final class ChatViewController: UIViewController {
   /// Questions this screen already opened on its own; closing one never reopens it unasked.
   private var presentedPrompts: Set<String> = []
   private var followsBottom = true
-  private var lastOpenedURL: (url: URL, at: Date)?
+  private let links = ChatLinkHandler()
   /// Called when the agent starts or stops, or its latest words change: (working, latest text).
   var onActivity: ((Bool, String?) -> Void)?
   /// A file path tapped in the transcript, as written there.
   var onOpenPath: ((String) -> Void)?
+  var onOpenItem: ((String) -> Void)?
   /// Fork from a response: a new chat holding this one through that item.
   var onFork: ((String) -> Void)?
   /// Read-only transcript for `/btw` answers and terminal sessions.
@@ -535,29 +535,7 @@ final class ChatViewController: UIViewController {
 
   /// A link from the transcript, where Settings › Browser says (ask, the in-app browser, or Safari).
   private func open(_ url: URL) {
-    // One tap can arrive twice from the Markdown view; open it once.
-    let now = Date()
-    guard lastOpenedURL?.url != url || now.timeIntervalSince(lastOpenedURL!.at) > 1 else { return }
-    lastOpenedURL = (url, now)
-    guard url.scheme == "http" || url.scheme == "https" else {
-      UIApplication.shared.open(url)
-      return
-    }
-    let inApp = { [weak self] in self?.present(SFSafariViewController(url: url), animated: true) }
-    let safari = { UIApplication.shared.open(url) }
-    switch PhoneSettings.linkOpenMode {
-    case .orcaBrowser: inApp()
-    case .phoneBrowser: safari()
-    case .ask:
-      let sheet = UIAlertController(title: url.host, message: url.absoluteString, preferredStyle: .actionSheet)
-      sheet.addAction(UIAlertAction(title: String(localized: "orcaios.links.inApp", defaultValue: "Open here"), style: .default) { _ in inApp() })
-      sheet.addAction(UIAlertAction(title: String(localized: "orcaios.links.safari", defaultValue: "Open in Safari"), style: .default) { _ in safari() })
-      sheet.addAction(UIAlertAction(title: String(localized: "common.copy", defaultValue: "Copy"), style: .default) { _ in
-        UIPasteboard.general.url = url
-      })
-      sheet.addAction(UIAlertAction(title: String(localized: "common.cancel", defaultValue: "Cancel"), style: .cancel))
-      present(sheet, animated: true)
-    }
+    links.open(url, from: self, anchor: view, onItem: onOpenItem)
   }
 
   private func currentSubagent(_ entry: ChatSubagent) -> ChatSubagent {

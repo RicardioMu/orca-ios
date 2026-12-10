@@ -23,6 +23,7 @@ public struct BotGroup: Decodable, Sendable, Equatable, Identifiable {
 
   public let id: String
   public let name: String
+  public let folderWorkspaceId: String?
   let hostId: String
   public let revision: Int
   public let createdAt: Double
@@ -102,14 +103,21 @@ public struct BotGroupMessage: Decodable, Sendable, Equatable, Identifiable {
   public struct Author: Decodable, Sendable, Equatable {
     public let kind: String
     public let name: String?
+    public let id: String?
   }
 
   public struct Turn: Decodable, Sendable, Equatable {
     public let operationId: String
     public let botName: String
+    public let botId: String?
     public let reply: String?
     public let answer: String?
     public let error: String?
+  }
+
+  public struct Peer: Decodable, Sendable, Equatable {
+    public let name: String
+    public let told: Bool?
   }
 
   public struct RemoteAsk: Decodable, Sendable, Equatable {
@@ -119,6 +127,8 @@ public struct BotGroupMessage: Decodable, Sendable, Equatable, Identifiable {
 
     public let requestId: String
     public let name: String
+    public let environmentId: String?
+    public let botId: String?
     public let error: String?
     public let reply: Reply?
   }
@@ -131,11 +141,19 @@ public struct BotGroupMessage: Decodable, Sendable, Equatable, Identifiable {
   let groupId: String
   let threadId: String?
   public let sequence: Int
+  public let createdAt: Double?
   public let author: Author
   public let text: String
   public let turns: [Turn]
   public let remoteAsks: [RemoteAsk]?
   public let images: [Image]?
+  public let requester: Peer?
+  public let answeredBy: Peer?
+  public let fromItems: Bool?
+  public let fromReports: Bool?
+  public let mentioned: Bool?
+  public let pausedAfter: Int?
+  public let rootRequestId: String?
 }
 
 public struct BotGroupReply: Decodable, Sendable, Equatable {

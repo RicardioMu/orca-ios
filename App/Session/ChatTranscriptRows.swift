@@ -403,7 +403,10 @@ final class MessageMetaView: UIStackView {
 
   required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-  func set(time milliseconds: Double) { time.text = MessageClock.time(milliseconds) }
+  func set(time milliseconds: Double?) {
+    time.text = milliseconds.map(MessageClock.time)
+    time.isHidden = milliseconds == nil
+  }
 
   private static func label(_ icon: Lucide) -> String {
     switch icon {
@@ -487,7 +490,7 @@ final class UserMessageView: UIView {
 
   func show(
     text value: String, images sources: [ImageViewerController.Source] = [], at time: Double?, sending: Bool,
-    notice problem: String? = nil
+    notice problem: String? = nil, scale: CGFloat = 1
   ) {
     notice.text = problem
     notice.isHidden = problem == nil
@@ -495,7 +498,8 @@ final class UserMessageView: UIView {
     // A quote it opens with draws as its own block over the words.
     let parts = ChatQuote.split(value)
     quoted.show(parts.quote)
-    text.styledText = ChatMarkdown.linkingPaths(ChatMarkdown.inline(parts.body, color: Palette.chatForegroundStrong))
+    let base = ChatProse.bodyAttributes(color: Palette.chatForegroundStrong, scale: scale)
+    text.styledText = ChatMarkdown.linkingPaths(ChatMarkdown.inline(parts.body, color: Palette.chatForegroundStrong, base: base))
     text.isHidden = parts.body.isEmpty
     images.show(sources)
     if let time { meta.set(time: time) }
@@ -724,10 +728,10 @@ final class AnswerView: UIView {
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
   /// `width` is the row's: the text wraps inside its margins, measured before the row is laid out.
-  func show(markdown: String, id: String, at time: Double, streaming: Bool, width: CGFloat) {
+  func show(markdown: String, id: String, at time: Double?, streaming: Bool, width: CGFloat, scale: CGFloat = 1) {
     raw = markdown
     body.setWidth(width - Spacing.lg * 2)
-    body.show(markdown, streaming: streaming, identity: id)
+    body.show(markdown, streaming: streaming, identity: id, scale: scale)
     meta.set(time: time)
     meta.isHidden = streaming
     // Release one end before taking the other, so the two never hold at once.

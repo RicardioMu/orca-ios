@@ -15,14 +15,15 @@ enum ChatProse {
     ChatTextSettings.current.bodyFont(ofSize: bodySize, weight: weight)
   }
 
-  static func bodyAttributes(color: UIColor = Palette.textPrimary, font: UIFont? = nil) -> [NSAttributedString.Key: Any] {
-    let font = font ?? bodyFont()
+  static func bodyAttributes(color: UIColor = Palette.textPrimary, font: UIFont? = nil, scale: CGFloat = 1) -> [NSAttributedString.Key: Any] {
+    let font = font ?? ChatTextSettings.current.bodyFont(ofSize: bodySize * scale)
+    let lineHeight = bodyLine * scale
     let paragraph = NSMutableParagraphStyle()
-    paragraph.minimumLineHeight = bodyLine
-    paragraph.maximumLineHeight = bodyLine
+    paragraph.minimumLineHeight = lineHeight
+    paragraph.maximumLineHeight = lineHeight
     return [
       .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
-      .baselineOffset: (bodyLine - font.lineHeight) / 2,
+      .baselineOffset: (lineHeight - font.lineHeight) / 2,
     ]
   }
 }

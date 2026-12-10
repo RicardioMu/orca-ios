@@ -146,6 +146,8 @@ final class ActivityRowView: UIView {
   private let spinner = UIActivityIndicatorView(style: .medium)
   private let chevron = LucideView(.chevronRight, size: 13, strokeWidth: 2, color: Palette.textMuted)
 
+  var wrapsText = false
+
   init() {
     super.init(frame: .zero)
     spinner.transform = CGAffineTransform(scaleX: 0.65, y: 0.65)
@@ -176,6 +178,8 @@ final class ActivityRowView: UIView {
   func show(icon glyph: Lucide, text: String, detail extra: String? = nil, running: Bool, attention: Bool = false, opens: Bool = true, expanded: Bool = false) {
     icon.icon = glyph
     icon.color = attention ? Palette.statusAmber : Palette.textMuted
+    label.numberOfLines = wrapsText ? 0 : 1
+    label.font = .systemFont(ofSize: ChatProse.metaSize)
     label.text = text
     label.textColor = attention ? Palette.statusAmber : Palette.textSecondary
     detail.text = extra

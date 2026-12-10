@@ -63,8 +63,12 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   private var textTop: NSLayoutConstraint!
   private var textUnderChips: NSLayoutConstraint!
   private var working = false
+  private let groupPlaceholder: String?
+  private var sendAvailable = true
+  private var sending = false
 
-  init() {
+  init(groupPlaceholder: String? = nil) {
+    self.groupPlaceholder = groupPlaceholder
     super.init(frame: .zero)
     translatesAutoresizingMaskIntoConstraints = false
     (container.effect as? UIGlassContainerEffect)?.spacing = 8
@@ -93,7 +97,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     textView.setContentHuggingPriority(.defaultLow, for: .horizontal)
     placeholder.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-    placeholder.text = Self.placeholderText
+    placeholder.text = groupPlaceholder ?? Self.placeholderText
     placeholder.isUserInteractionEnabled = false
 
     attach.configuration?.image = Lucide.plus.image(size: 20, strokeWidth: 2)
@@ -115,9 +119,16 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
         })
       }
     ])
-    textView.onPasteAttachments = { [weak self] providers in self?.take(providers) }
-    textView.onPasteText = { [weak self] text in self?.add([AttachmentIntake.textFile(text)]) }
-    addInteraction(UIDropInteraction(delegate: self))
+    if groupPlaceholder == nil {
+      textView.onPasteAttachments = { [weak self] providers in self?.take(providers) }
+      textView.onPasteText = { [weak self] text in self?.add([AttachmentIntake.textFile(text)]) }
+      addInteraction(UIDropInteraction(delegate: self))
+    } else {
+      attach.menu = nil
+      attach.accessibilityLabel = String(localized: "bots.groups.mention", defaultValue: "Mention a bot")
+      textView.font = .preferredFont(forTextStyle: .body)
+      textView.adjustsFontForContentSizeCategory = true
+    }
 
     attachmentStrip.showsHorizontalScrollIndicator = false
     attachmentStrip.translatesAutoresizingMaskIntoConstraints = false
@@ -247,15 +258,24 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     refresh()
   }
 
-  func textViewDidBeginEditing(_ textView: UITextView) { updateCollapsed(animated: true) }
+  func textViewDidBeginEditing(_ textView: UITextView) {
+    updateCollapsed(animated: true)
+    if groupPlaceholder != nil { reportToken() }
+  }
 
-  func textViewDidEndEditing(_ textView: UITextView) { updateCollapsed(animated: true) }
+  func textViewDidEndEditing(_ textView: UITextView) {
+    updateCollapsed(animated: true)
+    if groupPlaceholder != nil {
+      lastToken = nil
+      onToken?(nil)
+    }
+  }
 
   /// One line when nothing is being written; the card otherwise.
   /// At rest the + is a bare glyph inside the bar; while writing it sits on its own glass.
   private func styleAttach(collapsed: Bool) {
     var configuration: UIButton.Configuration = collapsed ? .plain() : .glass()
-    configuration.image = Lucide.plus.image(size: 20, strokeWidth: 2)
+    configuration.image = (groupPlaceholder == nil ? Lucide.plus : .atSign).image(size: 20, strokeWidth: 2)
     configuration.baseForegroundColor = Palette.textPrimary
     configuration.cornerStyle = .capsule
     configuration.contentInsets = .init(top: 10, leading: 10, bottom: 10, trailing: 10)
@@ -365,6 +385,35 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     refresh()
   }
 
+  func setGroupSendState(available: Bool, sending: Bool) {
+    guard sendAvailable != available || self.sending != sending else { return }
+    sendAvailable = available
+    self.sending = sending
+    // A draft remains editable while offline and stays in the field until acknowledged.
+    textView.isEditable = !sending
+    refresh()
+  }
+
+  func setMentionMenu(_ menu: UIMenu?) {
+    attach.menu = menu
+    attach.isEnabled = menu != nil && !sending
+  }
+
+  func insertMention(_ name: String) {
+    guard textView.isEditable else { return }
+    focus()
+    if let token = ComposerToken.at(draftText, cursor: textView.selectedRange.location), case .file = token {
+      complete(token, with: "@" + name)
+      return
+    }
+    let source = draftText as NSString
+    let cursor = textView.selectedRange.location
+    guard cursor <= source.length else { return }
+    let spacing = source.substring(to: cursor).last.map { $0.isWhitespace ? "" : " " } ?? ""
+    textView.insertText("\(spacing)@\(name) ")
+    textViewDidChange(textView)
+  }
+
   func textViewDidChange(_ textView: UITextView) {
     refresh()
     reportToken()
@@ -414,15 +463,20 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
       placeholder.textColor = Palette.textPrimary
       placeholder.isHidden = false
     } else {
-      placeholder.text = readOnlyPlaceholder?.title ?? Self.placeholderText
+      placeholder.text = readOnlyPlaceholder?.title ?? groupPlaceholder ?? Self.placeholderText
       placeholder.textColor = readOnlyPlaceholder?.color ?? Palette.textMuted
       placeholder.isHidden = !textView.text.isEmpty
     }
     let action: Action = !currentText.isEmpty || !attachments.isEmpty ? .send : working ? .stop : .dictate
-    sendButton.set(action)
+    sendButton.set(sending ? .loading : action)
     // Held until every attachment is on the host.
     let waitingForUpload = action == .send && (!uploading.isEmpty || reading > 0)
-    sendButton.alpha = readOnlyPlaceholder != nil || waitingForUpload ? 0.4 : 1
+    let unavailableGroupSend = groupPlaceholder != nil && action == .send && !sendAvailable
+    sendButton.alpha = readOnlyPlaceholder != nil || waitingForUpload || (unavailableGroupSend && !sending) ? 0.4 : 1
+    if groupPlaceholder != nil {
+      sendButton.isEnabled = !sending && !unavailableGroupSend
+      mic.isEnabled = !sending
+    }
     // Full screen holds its height; the drag owns it.
     guard fullScreenProgress == 0 else { return }
     if isCollapsed != !textView.isFirstResponder {
@@ -471,7 +525,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
 
   private func send(queue: Bool) {
     let text = textView.text ?? ""
-    guard !currentText.isEmpty || !attachments.isEmpty else { return }
+    guard sendAvailable, !sending, !currentText.isEmpty || !attachments.isEmpty else { return }
     if let waiting = attachments.first(where: { uploading.contains($0.id) }) ?? (reading > 0 ? attachments.first : nil) {
       UINotificationFeedbackGenerator().notificationOccurred(.warning)
       onError?(String(format: String(localized: "bots.failures.attachmentUploading", defaultValue: "%1$@ is still uploading."), waiting.name))
@@ -479,11 +533,13 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     }
     if reading > 0 { return }
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    let sending = attachments
-    textView.text = ""
-    attachments = []
-    refresh()
-    onSend?(text, sending, queue)
+    let outgoing = attachments
+    if groupPlaceholder == nil {
+      textView.text = ""
+      attachments = []
+      refresh()
+    }
+    onSend?(text, outgoing, queue)
     if fullScreenProgress > 0 { settleFullScreen(false) }
   }
 
@@ -904,8 +960,8 @@ final class ComposerTextView: UITextView {
   override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
     if action == #selector(paste(_:)) {
       let pasteboard = UIPasteboard.general
-      return pasteboard.hasStrings || pasteboard.hasImages || pasteboard.hasURLs
-        || AttachmentIntake.canAttach(pasteboard.itemProviders)
+      return pasteboard.hasStrings || pasteboard.hasURLs
+        || (onPasteAttachments != nil && (pasteboard.hasImages || AttachmentIntake.canAttach(pasteboard.itemProviders)))
     }
     return super.canPerformAction(action, withSender: sender)
   }
@@ -913,12 +969,12 @@ final class ComposerTextView: UITextView {
   override func paste(_ sender: Any?) {
     let pasteboard = UIPasteboard.general
     let providers = pasteboard.itemProviders
-    if AttachmentIntake.canAttach(providers) {
-      onPasteAttachments?(providers)
+    if let onPasteAttachments, AttachmentIntake.canAttach(providers) {
+      onPasteAttachments(providers)
       return
     }
-    if let text = pasteboard.string, AttachmentIntake.shouldPromotePastedText(text) {
-      onPasteText?(text)
+    if let onPasteText, let text = pasteboard.string, AttachmentIntake.shouldPromotePastedText(text) {
+      onPasteText(text)
       return
     }
     super.paste(sender)

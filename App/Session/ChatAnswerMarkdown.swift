@@ -21,6 +21,8 @@ final class ChatAnswerMarkdownView: UIView {
   private var width: CGFloat = 0
   private var shown: String?
   private var themeKey: ChatTextSettings?
+  private var typeScale: CGFloat = 1
+  private var appliedTypeScale: CGFloat = 1
 
   init() {
     super.init(frame: .zero)
@@ -66,7 +68,8 @@ final class ChatAnswerMarkdownView: UIView {
   private var revealed = 0
   private var revealLink: CADisplayLink?
 
-  func show(_ raw: String, streaming: Bool, identity: String) {
+  func show(_ raw: String, streaming: Bool, identity: String, scale: CGFloat = 1) {
+    typeScale = scale
     let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     let fresh = markdown.streamIdentity != AnyHashable(identity)
     // How far the words already on screen go; a new reply starts from nothing.
@@ -113,13 +116,15 @@ final class ChatAnswerMarkdownView: UIView {
 
   private func apply(_ text: String, streaming: Bool, identity: String) {
     let settings = ChatTextSettings.current
-    if settings != themeKey {
+    let themeChanged = settings != themeKey || typeScale != appliedTypeScale
+    if themeChanged {
       themeKey = settings
-      markdown.theme = Self.theme(settings)
+      appliedTypeScale = typeScale
+      markdown.theme = Self.theme(settings, scale: typeScale)
     }
     let animates = streaming && !measures
-    guard text != shown || markdown.isStreaming != animates else { return }
     let first = markdown.streamIdentity != AnyHashable(identity)
+    guard first || themeChanged || text != shown || markdown.isStreaming != animates else { return }
     // A row put to another reply sizes itself as it comes on screen; only the same reply growing (streaming
     // or typing out) needs the list told.
     grows = !first
@@ -190,14 +195,14 @@ final class ChatAnswerMarkdownView: UIView {
   }
 
   /// The chat's prose on MarkdownView: the reader's font and size, the official colours.
-  private static func theme(_ settings: ChatTextSettings) -> MarkdownTheme {
+  private static func theme(_ settings: ChatTextSettings, scale: CGFloat) -> MarkdownTheme {
     var theme = MarkdownTheme()
-    let size = ChatProse.bodySize
+    let size = ChatProse.bodySize * scale
     theme.fonts.body = settings.bodyFont(ofSize: size)
     theme.fonts.bold = settings.bodyFont(ofSize: size, weight: .semibold)
     theme.fonts.italic = UIFont.italicSystemFont(ofSize: size)
-    theme.fonts.codeInline = Typography.mono(ChatProse.codeSize)
-    theme.fonts.code = Typography.mono(ChatProse.codeSize)
+    theme.fonts.codeInline = Typography.mono(ChatProse.codeSize * scale)
+    theme.fonts.code = Typography.mono(ChatProse.codeSize * scale)
     theme.fonts.largeTitle = settings.bodyFont(ofSize: size * 1.3, weight: .bold)
     theme.fonts.title = settings.bodyFont(ofSize: size * 1.12, weight: .semibold)
     theme.fonts.footnote = settings.bodyFont(ofSize: size * 0.85)

@@ -341,6 +341,12 @@ final class SessionViewController: UIViewController {
             working: working, detail: detail)
         }
         chat.onOpenPath = { [weak self] path in self?.openPath(path) }
+        if bot != nil {
+          chat.onOpenItem = { [weak self] reference in
+            guard let self else { return }
+            ChatLinkHandler.openBotItem(reference, session: session, from: self)
+          }
+        }
         // Fork from a response: a new chat with the same agent, holding this one through that answer.
         chat.onFork = { [weak self] itemId in
           guard let self else { return }

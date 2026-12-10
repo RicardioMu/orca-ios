@@ -39,6 +39,15 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
   func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
     guard let scene = scene as? UIWindowScene else { return }
     let window = UIWindow(windowScene: scene)
+    #if DEBUG && targetEnvironment(simulator)
+    if ProcessInfo.processInfo.arguments.contains("--preview-bot-group"), let room = BotGroupPreview.make() {
+      window.rootViewController = UINavigationController(rootViewController: room)
+      window.tintColor = Palette.accentBlue
+      window.makeKeyAndVisible()
+      self.window = window
+      return
+    }
+    #endif
     window.rootViewController = HomeTabController()
     window.backgroundColor = Palette.bgBase
     window.tintColor = Palette.accentBlue
