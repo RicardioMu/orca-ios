@@ -37,6 +37,7 @@ public final class HostSession {
   @ObservationIgnored private var groupRefreshTask: Task<Void, Never>?
   @ObservationIgnored private var groupRefreshQueued = false
   @ObservationIgnored private var groupObservers: [UUID: (String, AsyncStream<Void>.Continuation)] = [:]
+  @ObservationIgnored private var recentRooms: [(room: BotGroupRoom, history: BotGroupHistory)] = []
 
   /// How often the list is read again even when no event asked for it.
   static let pollInterval: Duration = .seconds(20)
@@ -257,7 +258,36 @@ public final class HostSession {
     botGroupsForeground && connectionState == .connected && !groupStatusPending && botGroupListingState != .unavailable
   }
 
+  /// A partial listing cannot establish that a room has been removed.
+  public func isBotGroupRoomAvailable(_ room: BotGroupRoom) -> Bool {
+    if botGroupListingState == .unavailable || connectionState == .authFailed { return false }
+    guard botGroupListingState == .ready(incomplete: false) else { return true }
+    guard let group = botGroups.first(where: { $0.id == room.groupId }) else { return false }
+    return room.threadId.map { id in group.threads?.contains { $0.id == id } == true } ?? true
+  }
+
+  /// Each paired host keeps a small in-memory window of recently opened rooms.
+  public func cachedBotGroupHistory(_ room: BotGroupRoom) -> BotGroupHistory? {
+    guard isBotGroupRoomAvailable(room), let index = recentRooms.firstIndex(where: { $0.room == room }) else { return nil }
+    let entry = recentRooms.remove(at: index)
+    recentRooms.append(entry)
+    return entry.history
+  }
+
+  public func rememberBotGroupHistory(_ history: BotGroupHistory, room: BotGroupRoom) {
+    guard isBotGroupRoomAvailable(room), history.group.id == room.groupId,
+      history.messages.allSatisfy({ room.contains($0) }) else { return }
+    forgetBotGroupHistory(room)
+    if recentRooms.count >= 8 { recentRooms.removeFirst() }
+    recentRooms.append((room, history))
+  }
+
+  public func forgetBotGroupHistory(_ room: BotGroupRoom) {
+    recentRooms.removeAll { $0.room == room }
+  }
+
   private func markBotGroupsUnavailable() {
+    recentRooms.removeAll()
     botGroups = []
     botGroupListingState = .unavailable
   }
@@ -276,6 +306,9 @@ public final class HostSession {
           guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
           if listing.groups != botGroups { botGroups = listing.groups }
           botGroupListingState = .ready(incomplete: listing.incomplete)
+          if !listing.incomplete {
+            recentRooms = recentRooms.filter { isBotGroupRoomAvailable($0.room) }
+          }
         } catch let error as RPCError where ["method_not_found", "forbidden"].contains(error.code) {
           guard !Task.isCancelled, connectionState == .connected, lastConnectedAt == connectedAt else { continue }
           markBotGroupsUnavailable()

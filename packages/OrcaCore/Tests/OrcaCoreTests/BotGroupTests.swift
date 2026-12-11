@@ -360,6 +360,52 @@ import Testing
     }
   }
 
+  @MainActor @Test func reopensCachedRoomsByHostAndThreadAndEvictsDeletedHistory() async throws {
+    let main = BotGroupRoom(groupId: "group")
+    let thread = BotGroupRoom(groupId: "group", threadId: "thread")
+    let listing = LockedBox<[JSONValue]>([Self.group])
+    let host = FakeHost { request, socket in
+      switch request["method"]?.stringValue {
+      case "status.get": socket.succeed(request, ["capabilities": [.string(HostCapability.botGroups)]])
+      case "bots.groups.list": socket.succeed(request, ["groups": .array(listing.get())])
+      case "bots.groups.read":
+        let thread = request["params"]?["threadId"]?.stringValue
+        let message = Self.post(1, text: thread ?? "main", thread: thread)
+        socket.succeed(request, ["group": Self.group, "messages": [message], "hasEarlier": false])
+      default: socket.succeed(request, [:])
+      }
+    }
+    let offer = PairingOffer(endpoint: "ws://host.test:6768", deviceToken: "token", publicKeyB64: host.publicKeyB64)
+    let session = HostSession(host: PairedHost(name: "Synthetic desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
+    let otherSession = HostSession(host: PairedHost(name: "Other synthetic desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
+    session.start()
+    await eventually("the complete group list") { session.botGroupListingState == .ready(incomplete: false) }
+    let mainHistory = try await session.api.botGroupHistory(main, retaining: nil)
+    let threadHistory = try await session.api.botGroupHistory(thread, retaining: nil)
+    session.rememberBotGroupHistory(mainHistory, room: main)
+    session.rememberBotGroupHistory(threadHistory, room: thread)
+    #expect(session.cachedBotGroupHistory(main)?.messages.first?.text == "main")
+    #expect(session.cachedBotGroupHistory(thread)?.messages.first?.text == "thread")
+    #expect(otherSession.cachedBotGroupHistory(main) == nil)
+    #expect(host.seenRequests.filter { $0["method"] == "bots.groups.read" }.count == 2)
+
+    var group = try #require(Self.group.objectValue)
+    group["threads"] = [["unexpected": true]]
+    listing.set([.object(group)])
+    session.nudge()
+    await eventually("an incomplete group list") { session.botGroupListingState == .ready(incomplete: true) }
+    #expect(session.cachedBotGroupHistory(thread) != nil)
+
+    group["threads"] = []
+    listing.set([.object(group)])
+    session.nudge()
+    await eventually("the thread removal") { !session.isBotGroupRoomAvailable(thread) }
+    #expect(session.cachedBotGroupHistory(thread) == nil)
+    #expect(session.cachedBotGroupHistory(main) != nil)
+    session.stop()
+    #expect(session.cachedBotGroupHistory(main) == nil)
+  }
+
   @Test func scopesGroupChangesAndKeepsUnscopedReconnectInvalidations() {
     #expect(BotGroupChange(event: ["type": "botsChanged", "kinds": ["groups"], "groupIds": ["group"]])?.groupIds == ["group"])
     #expect(BotGroupChange(event: ["type": "botsChanged", "kinds": ["items"]]) == nil)

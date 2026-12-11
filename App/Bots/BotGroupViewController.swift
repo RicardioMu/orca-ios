@@ -9,6 +9,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private let room: BotGroupRoom
   private var group: BotGroup
   private var history: BotGroupHistory?
+  private var historyConnection: Date?
   private var lines: [BotGroupTranscriptRow] = []
   private var updates: Task<Void, Never>?
   private var readTask: Task<Void, Never>?
@@ -62,6 +63,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     self.group = group
     room = BotGroupRoom(groupId: group.id, threadId: threadId)
     super.init(nibName: nil, bundle: nil)
+    hidesBottomBarWhenPushed = true
   }
 
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -169,6 +171,12 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: BotGroupViewController, _) in
       controller.chatTextChanged()
     }
+    if let cached = session.cachedBotGroupHistory(room) {
+      history = cached
+      group = cached.group
+      renderedBots = session.bots.bots
+      render(followTail: true)
+    }
     updateControls()
   }
 
@@ -211,6 +219,8 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     #if DEBUG && targetEnvironment(simulator)
     if preview { return }
     #endif
+    historyConnection = nil
+    updateControls()
     let invalidations = session.botGroupUpdates(groupId: room.groupId)
     updates = Task { [weak self] in
       for await _ in invalidations { self?.load() }
@@ -234,6 +244,10 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     super.viewDidDisappear(animated)
     updates?.cancel()
     updates = nil
+    cancelRead()
+  }
+
+  private func cancelRead() {
     readTask?.cancel()
     readTask = nil
     readId = nil
@@ -251,10 +265,13 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     if preview { return }
     #endif
     let connected = session.connectionState == .connected
-    let unavailable = session.botGroupListingState == .unavailable || session.connectionState == .authFailed
-    if unavailable, history != nil { clearHistory() }
+    let unavailable = !session.isBotGroupRoomAvailable(room)
+    if unavailable {
+      cancelRead()
+      if history != nil { clearHistory() }
+    }
     updateAttachmentAvailability()
-    composer.setGroupSendState(available: session.canReadBotGroups && history != nil, sending: outgoing.isSending)
+    composer.setGroupSendState(available: canSend, sending: outgoing.isSending)
     if unavailable {
       status.text = String(localized: "bots.groups.roomUnavailable", defaultValue: "This group chat is unavailable.")
     } else if !connected {
@@ -298,10 +315,15 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     navigationItem.rightBarButtonItems = items
   }
 
+  private var canSend: Bool {
+    guard let historyConnection else { return false }
+    return session.canReadBotGroups && session.isBotGroupRoomAvailable(room) && session.lastConnectedAt == historyConnection
+  }
+
   private func updateAttachmentAvailability() {
     let member = history?.attachmentSessionId
     let notice: String?
-    if !session.canReadBotGroups || history == nil {
+    if !canSend {
       notice = String(localized: "bots.groups.attachmentsWaitForDesktop", defaultValue: "Connect to the desktop and open the group to attach files.")
     } else if !BotGroupHistory.supportsAttachments(on: session.status) {
       notice = String(localized: "bots.groups.attachmentsHostTooOld", defaultValue: "Update the desktop to attach files in group chats.")
@@ -338,7 +360,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   private func load(earlier: Bool = false) {
-    guard let connectedAt = session.lastConnectedAt, session.canReadBotGroups else {
+    guard let connectedAt = session.lastConnectedAt, session.canReadBotGroups, session.isBotGroupRoomAvailable(room) else {
       table.refreshControl?.endRefreshing()
       return
     }
@@ -360,10 +382,12 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
           next = try await api.botGroupHistory(room, retaining: previous)
         }
         if let self, readId == id, session.connectionState == .connected, session.lastConnectedAt == connectedAt,
-          session.botGroupListingState != .unavailable
+          session.isBotGroupRoomAvailable(room)
         {
           readError = nil
           history = next
+          historyConnection = connectedAt
+          session.rememberBotGroupHistory(next, room: room)
           group = next.group
           if let post = outgoing.reconcile(next) {
             clearSentDraft(post)
@@ -395,7 +419,9 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   private func clearHistory() {
+    session.forgetBotGroupHistory(room)
     history = nil
+    historyConnection = nil
     outgoing = BotGroupOutgoing()
     sendError = nil
     attachmentError = nil
@@ -406,7 +432,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   private func send(_ text: String, attachments: [OutgoingAttachment]) {
-    guard let history, session.canReadBotGroups else { return }
+    guard let history, canSend else { return }
     if !attachments.isEmpty && attachmentSessionId == nil {
       attachmentError = String(localized: "bots.failures.groupAttachmentsUnavailable", defaultValue: "This computer can't take attachments right now. Try sending again in a moment.")
       updateControls()
