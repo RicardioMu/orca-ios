@@ -1,0 +1,183 @@
+# Manual-only verification of the frozen Orca iOS group attachment candidate.
+workflows:
+  group-keyboard-preview:
+    name: Group attachments and keyboard - iPhone 17e screenshots
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    triggering: &manual_only
+      events: []
+    environment: &frozen_candidate
+      xcode: '27.2'
+      vars:
+        CANDIDATE_SHA: 'e7c8cb5d2ba783ea725a3521c6d7397bc3401111'
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+    scripts:
+      - &prepare
+        name: Verify the selected Xcode and fetch the frozen public candidate
+        script: |
+          set -euo pipefail
+          : "${CM_BUILD_DIR:?}" "${CM_ENV:?}"
+          export ORCA_OUTPUT="$CM_BUILD_DIR/orca-artifacts"
+          mkdir -p "$ORCA_OUTPUT"
+          exec > >(tee "$ORCA_OUTPUT/environment.log") 2>&1
+
+          test "${CM_TRIGGER_SOURCE:-}" = api
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          xcode-select -p
+          version="$(xcodebuild -version)"
+          printf '%s\n' "$version"
+          test "$version" = "$(printf 'Xcode 27.2\nBuild version 27B52')"
+
+          source="$(mktemp -d "${TMPDIR:-/tmp}/orca-source.XXXXXX")"
+          git -C "$source" init --quiet
+          git -C "$source" fetch --no-tags --depth=1 https://github.com/RicardioMu/orca-ios.git "$CANDIDATE_SHA"
+          git -C "$source" checkout --quiet --detach FETCH_HEAD
+          head="$(git -C "$source" rev-parse HEAD)"
+          test "$head" = "$CANDIDATE_SHA"
+          printf 'Workflow checkout: %s\nCandidate checkout: %s\n' "$(git -C "$CM_BUILD_DIR" rev-parse HEAD)" "$head"
+          printf 'ORCA_SOURCE=%s\nORCA_OUTPUT=%s\n' "$source" "$ORCA_OUTPUT" >> "$CM_ENV"
+      - &xcodegen
+        name: Make XcodeGen available
+        script: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Build the frozen Debug app for the iOS Simulator
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/simulator-build.log") 2>&1
+          cd "$ORCA_SOURCE"
+          xcodegen --quiet
+          xcodebuild -project Orca.xcodeproj -scheme Orca -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$ORCA_SOURCE/.build/preview-build" -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Capture the synthetic room on iOS 27.2
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/simulator.log") 2>&1
+          xcrun simctl list runtimes available -j > "$ORCA_OUTPUT/runtimes.json"
+          xcrun simctl list devices available -j > "$ORCA_OUTPUT/devices.json"
+          udid="$(python3 - "$ORCA_OUTPUT/runtimes.json" "$ORCA_OUTPUT/devices.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          runtime_id = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          runtimes = json.loads(Path(sys.argv[1]).read_text())["runtimes"]
+          if not any(r["identifier"] == runtime_id and r["isAvailable"] for r in runtimes):
+              raise SystemExit("iOS 27.2 simulator runtime is unavailable")
+          devices = json.loads(Path(sys.argv[2]).read_text())["devices"].get(runtime_id, [])
+          device = next((d for d in devices if d["name"] == "iPhone 17e" and d["isAvailable"]), None)
+          if device is None:
+              raise SystemExit("No available iPhone 17e on iOS 27.2")
+          print(device["udid"])
+          PY
+          )"
+          printf 'Simulator: iPhone 17e, iOS 27.2 (%s)\n' "$udid"
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
+          xcrun simctl bootstatus "$udid" -b
+
+          app="$ORCA_SOURCE/.build/preview-build/Build/Products/Debug-iphonesimulator/Orca.app"
+          bundle=com.thm.orcaios
+          xcrun simctl install "$udid" "$app"
+
+          # Prewarm the first software-keyboard opening and attempt to suppress its swipe tutorial.
+          xcrun simctl spawn "$udid" defaults write -g KeyboardContinuousPathEnabled -bool false || true
+          xcrun simctl spawn "$udid" defaults write -g KeyboardShowContinuousPathIntroduction -bool false || true
+          xcrun simctl spawn "$udid" defaults write -g KeyboardContinuousPathIntroductionShown -bool true || true
+          xcrun simctl launch "$udid" "$bundle" --preview-bot-group --preview-group-keyboard
+          sleep 10
+
+          capture() {
+            local appearance="$1" section="$2"
+            shift 2
+            xcrun simctl terminate "$udid" "$bundle" >/dev/null 2>&1 || true
+            xcrun simctl ui "$udid" appearance "$appearance"
+            xcrun simctl launch "$udid" "$bundle" --preview-bot-group "$@"
+            sleep 6
+            xcrun simctl io "$udid" screenshot "$ORCA_OUTPUT/group-$appearance-$section.png"
+          }
+          for appearance in light dark; do
+            capture "$appearance" top --preview-group-top
+            capture "$appearance" keyboard --preview-group-keyboard
+            capture "$appearance" history-keyboard --preview-group-top --preview-group-keyboard
+            capture "$appearance" attachments --preview-group-attachments
+            capture "$appearance" attachments-keyboard --preview-group-attachments --preview-group-keyboard
+          done
+    artifacts:
+      - orca-artifacts/*.log
+      - orca-artifacts/*.json
+      - orca-artifacts/*.png
+
+  orca-core-tests:
+    name: OrcaCore Swift tests
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    triggering: *manual_only
+    environment: *frozen_candidate
+    scripts:
+      - *prepare
+      - name: Run OrcaCore tests at the frozen commit
+        script: |
+          set -euo pipefail
+          cd "$ORCA_SOURCE/packages/OrcaCore"
+          swift test 2>&1 | tee "$ORCA_OUTPUT/orcacore.log"
+    artifacts:
+      - orca-artifacts/*.log
+
+  unsigned-iphoneos-ipa:
+    name: Optional unsigned iPhone IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    triggering: *manual_only
+    environment: *frozen_candidate
+    scripts:
+      - *prepare
+      - *xcodegen
+      - name: Build and verify an unsigned App and Widget
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/ipa-build.log") 2>&1
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          cd "$ORCA_SOURCE"
+          stage="$(mktemp -d "${TMPDIR:-/tmp}/orca-ipa.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          name="Orca-iOS-${CANDIDATE_SHA:0:7}-unsigned.ipa"
+          scripts/ipa.sh "$stage/$name"
+
+          mkdir "$stage/extracted"
+          unzip -q "$stage/$name" -d "$stage/extracted"
+          app="$stage/extracted/Payload/Orca.app"
+
+          verify_bundle() {
+            local bundle="$1" identifier="$2" executable platform load_commands
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Info.plist")" = "$identifier"
+            executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")"
+            test -x "$bundle/$executable"
+            test "$(xcrun lipo -archs "$bundle/$executable")" = arm64
+            platform="$(xcrun vtool -show-build "$bundle/$executable" | awk '$1 == "platform" { print $2 }')"
+            test "$platform" = IOS
+            test ! -e "$bundle/_CodeSignature"
+            test ! -e "$bundle/embedded.mobileprovision"
+            load_commands="$(xcrun otool -l "$bundle/$executable")"
+            if grep -F 'LC_CODE_SIGNATURE' <<< "$load_commands"; then
+              printf 'Unexpected signature in %s\n' "$identifier" >&2
+              return 1
+            fi
+            printf '%s: iphoneos arm64, unsigned\n' "$identifier"
+          }
+
+          test -x "$app/Orca"
+          verify_bundle "$app" com.thm.orcaios
+          verify_bundle "$app/PlugIns/OrcaWidgets.appex" com.thm.orcaios.widgets
+          (cd "$stage" && shasum -a 256 "$name" | tee "$ORCA_OUTPUT/$name.sha256")
+          mv "$stage/$name" "$ORCA_OUTPUT/$name"
+    artifacts:
+      - orca-artifacts/*.log
+      - orca-artifacts/*.ipa
+      - orca-artifacts/*.sha256
