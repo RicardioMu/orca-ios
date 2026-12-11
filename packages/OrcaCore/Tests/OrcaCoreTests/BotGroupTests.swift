@@ -151,13 +151,15 @@ import Testing
     }
     var outgoing = BotGroupOutgoing()
     let post = try BotGroupPost(text: "@Sage Bot check this", attachments: [])
-    let id = try #require(outgoing.begin(post)).id
+    let initialSend = outgoing.begin(post)
+    let id = try #require(initialSend).id
     await #expect(throws: ConnectionError.interrupted) {
       _ = try await api.sendToBotGroup(room, revision: 4, messageId: id, text: "@Sage Bot check this")
     }
     let failed = outgoing.fail(id)
     #expect(failed && outgoing.rows(in: history).last?.delivery == .failed)
-    let retry = try #require(outgoing.begin(post))
+    let retryAttempt = outgoing.begin(post)
+    let retry = try #require(retryAttempt)
     #expect(retry.id == id && outgoing.rows(in: history).last?.delivery == .sending)
     let receipt = try await api.sendToBotGroup(room, revision: 5, messageId: retry.id, text: retry.post.text)
     let acknowledged = outgoing.acknowledge(receipt)
@@ -197,7 +199,8 @@ import Testing
     let initial = try await api.botGroupHistory(room, retaining: nil)
     var outgoing = BotGroupOutgoing()
     let post = try BotGroupPost(text: text, attachments: [])
-    let send = try #require(outgoing.begin(post))
+    let sendAttempt = outgoing.begin(post)
+    let send = try #require(sendAttempt)
     let key = send.id.uuidString.lowercased()
     let sendTask = Task { try await api.sendToBotGroup(room, revision: 4, messageId: send.id, text: send.post.text) }
     await eventually("a send awaiting its receipt") { sent.get() != nil }
@@ -241,7 +244,8 @@ import Testing
   @Test func readCanConfirmFirstAndTheLateReceiptCannotSettleAnotherSend() async throws {
     var outgoing = BotGroupOutgoing()
     let first = try BotGroupPost(text: "first", attachments: [])
-    let send = try #require(outgoing.begin(first))
+    let sendAttempt = outgoing.begin(first)
+    let send = try #require(sendAttempt)
     let stored = Self.post(1, id: send.id.uuidString.lowercased(), text: first.text)
     let history = try await BotGroupHistory.recent(retaining: nil) { _, _ in
       try JSONValue.object(["group": Self.group, "messages": [stored], "hasEarlier": false]).decode()
@@ -249,7 +253,8 @@ import Testing
     let accepted = outgoing.reconcile(history)
     #expect(accepted == first)
     let next = try BotGroupPost(text: "second", attachments: [])
-    let second = try #require(outgoing.begin(next))
+    let secondAttempt = outgoing.begin(next)
+    let second = try #require(secondAttempt)
     let lateReceipt = outgoing.acknowledge(try stored.decode())
     let lateFailure = outgoing.fail(send.id)
     #expect(lateReceipt == nil && !lateFailure && outgoing.isSending)
@@ -307,13 +312,15 @@ import Testing
     #expect(post.text == (inThread ? "@Sage Bot please review\n" + reference : reference))
     #expect(post.imagePaths == (inThread ? [imagePath] : []))
     var outgoing = BotGroupOutgoing()
-    let first = try #require(outgoing.begin(post))
+    let firstAttempt = outgoing.begin(post)
+    let first = try #require(firstAttempt)
     await #expect(throws: ConnectionError.interrupted) {
       _ = try await api.sendToBotGroup(room, revision: 4, messageId: first.id, text: post.text, images: post.imagePaths)
     }
     let failed = outgoing.fail(first.id)
     #expect(failed)
-    let retry = try #require(outgoing.begin(post))
+    let retryAttempt = outgoing.begin(post)
+    let retry = try #require(retryAttempt)
     #expect(retry.id == first.id)
     let accepted = try await api.sendToBotGroup(room, revision: 4, messageId: retry.id, text: post.text, images: post.imagePaths)
     #expect(accepted.images?.map(\.name) ?? [] == (inThread ? [imageName] : []))

@@ -473,7 +473,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     if summarizing {
       let words = currentText.replacingOccurrences(of: "\n", with: " ")
       var files = attachments.isEmpty && reading == 0 ? nil : "📎 \(attachments.count + reading)"
-      if !uploading.isEmpty || reading > 0 {
+      if !uploadTasks.isEmpty || reading > 0 {
         files = (files ?? "") + " " + String(localized: "orcaios.composer.uploading", defaultValue: "Uploading…")
       }
       placeholder.text = [files, words.isEmpty ? nil : words].compactMap { $0 }.joined(separator: "  ")
@@ -683,9 +683,9 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
         let path = try await upload(attachment) { [weak self] progress in
           guard isGroup else { return }
           Task { @MainActor in
-            guard let self, uploadProgress[id] != nil else { return }
-            uploadProgress[id] = Float(progress)
-            progressViews[id]?.setProgress(Float(progress), animated: true)
+            guard let self, self.uploadProgress[id] != nil else { return }
+            self.uploadProgress[id] = Float(progress)
+            self.progressViews[id]?.setProgress(Float(progress), animated: true)
           }
         }
         guard let self, !Task.isCancelled else { return }
