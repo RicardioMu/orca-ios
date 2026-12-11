@@ -433,13 +433,13 @@ import Testing
 
     var group = try #require(Self.group.objectValue)
     group["threads"] = [["unexpected": true]]
-    listing.set([.object(group)])
+    listing.set([.object(group), sibling])
     session.nudge()
     await eventually("an incomplete group list") { session.botGroupListingState == .ready(incomplete: true) }
     #expect(session.cachedBotGroupHistory(thread) != nil)
 
     group["threads"] = []
-    listing.set([.object(group)])
+    listing.set([.object(group), sibling])
     session.nudge()
     await eventually("the thread removal") { !session.isBotGroupRoomAvailable(thread) }
     #expect(session.cachedBotGroupHistory(thread) == nil)
