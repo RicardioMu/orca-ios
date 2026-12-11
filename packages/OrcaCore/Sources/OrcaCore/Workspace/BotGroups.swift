@@ -324,7 +324,7 @@ extension HostAPI {
     return page
   }
 
-  public func sendToBotGroup(_ room: BotGroupRoom, revision: Int, messageId: UUID, text: String) async throws {
+  public func sendToBotGroup(_ room: BotGroupRoom, revision: Int, messageId: UUID, text: String) async throws -> BotGroupMessage {
     struct Result: Decodable { let message: BotGroupMessage }
     var params = room.params
     params["revision"] = .number(Double(revision))
@@ -332,8 +332,11 @@ extension HostAPI {
     // The desktop parses @Name and @everyone out of the post's text against its current roster.
     params["text"] = .string(text)
     let result: Result = try await connection.request("bots.groups.send", .object(params)).decode()
-    guard room.contains(result.message), result.message.id == messageId.uuidString.lowercased() else {
+    guard room.contains(result.message), result.message.id == messageId.uuidString.lowercased(),
+      result.message.author.kind == "owner"
+    else {
       throw BotGroupReadError.inconsistentPage
     }
+    return result.message
   }
 }

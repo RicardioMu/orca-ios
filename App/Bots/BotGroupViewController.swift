@@ -14,8 +14,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private var refreshQueued = false
   private var readError: String?
   private var sendError: String?
-  private var pending: (id: UUID, text: String)?
-  private var sending = false
+  private var outgoing = BotGroupOutgoing()
   private var showsEarlier = false
   private var followsTail = true
   private var updatingRows = false
@@ -228,7 +227,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     let connected = session.connectionState == .connected
     let unavailable = session.botGroupListingState == .unavailable || session.connectionState == .authFailed
     if unavailable, history != nil { clearHistory() }
-    composer.setGroupSendState(available: session.canReadBotGroups && history != nil, sending: sending)
+    composer.setGroupSendState(available: session.canReadBotGroups && history != nil, sending: outgoing.isSending)
     if unavailable {
       status.text = String(localized: "bots.groups.roomUnavailable", defaultValue: "This group chat is unavailable.")
     } else if !connected {
@@ -285,7 +284,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
 
   private func updateMentionSuggestions(_ token: ComposerToken?) {
     mentionToken = token
-    guard !sending, session.botGroupListingState != .unavailable, composer.textView.isFirstResponder,
+    guard !outgoing.isSending, session.botGroupListingState != .unavailable, composer.textView.isFirstResponder,
       case let .file(query, _)? = token
     else { return suggestions.show([]) }
     suggestions.show(mentionChoices.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) })
@@ -323,10 +322,10 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
           readError = nil
           history = next
           group = next.group
-          if let pending, next.messages.contains(where: { $0.id == pending.id.uuidString.lowercased() }) {
-            acknowledge(pending.text)
+          if let text = outgoing.reconcile(next) {
+            clearSentDraft(text)
           }
-          render(next, followTail: !earlier)
+          render(followTail: !earlier)
         }
       } catch {
         if let self, readId == id, session.lastConnectedAt == connectedAt {
@@ -354,7 +353,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
 
   private func clearHistory() {
     history = nil
-    pending = nil
+    outgoing = BotGroupOutgoing()
     sendError = nil
     composer.restore(text: "", attachments: [])
     suggestions.show([])
@@ -362,40 +361,39 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   }
 
   private func send(_ text: String) {
-    guard !sending, let history, session.canReadBotGroups else { return }
-    let id = pending.flatMap { $0.text == text ? $0.id : nil } ?? UUID()
-    pending = (id, text)
-    sending = true
+    guard let history, session.canReadBotGroups, let send = outgoing.begin(text) else { return }
+    followsTail = true
     sendError = nil
+    render(followTail: true)
     updateControls()
     let api = session.api
     let room = room
     let revision = history.group.revision
     Task { [weak self] in
       do {
-        try await api.sendToBotGroup(room, revision: revision, messageId: id, text: text)
-        self?.acknowledge(text)
-      } catch ConnectionError.interrupted {
-        self?.noteUnconfirmed(id)
-      } catch ConnectionError.timedOut {
-        self?.noteUnconfirmed(id)
+        let message = try await api.sendToBotGroup(room, revision: revision, messageId: send.id, text: send.text)
+        guard let self, let accepted = outgoing.acknowledge(message) else { return }
+        clearSentDraft(accepted)
       } catch {
-        if self?.pending?.id == id { self?.sendError = TasksViewController.message(error) }
+        guard let self, outgoing.fail(send.id) else { return }
+        switch error {
+        case ConnectionError.interrupted, ConnectionError.timedOut:
+          sendError = String(localized: "bots.groups.unconfirmed", defaultValue: "Send unconfirmed. Tap Send to retry.")
+        case let error as RPCError where Self.roomUnavailable(error):
+          clearHistory()
+          sendError = TasksViewController.message(error)
+        default:
+          sendError = TasksViewController.message(error)
+        }
       }
       guard let self else { return }
-      sending = false
+      render(followTail: true)
       updateControls()
       if updates != nil { load() }
     }
   }
 
-  private func noteUnconfirmed(_ id: UUID) {
-    guard pending?.id == id else { return }
-    sendError = String(localized: "bots.groups.unconfirmed", defaultValue: "Send unconfirmed. Tap Send to retry.")
-  }
-
-  private func acknowledge(_ text: String) {
-    pending = nil
+  private func clearSentDraft(_ text: String) {
     sendError = nil
     if composer.draftText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
       composer.restore(text: "", attachments: [])
@@ -403,8 +401,9 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     }
   }
 
-  private func render(_ history: BotGroupHistory, followTail: Bool) {
-    let next = BotGroupTranscriptRow.rows(messages: history.messages, replies: history.replies)
+  private func render(followTail: Bool) {
+    guard let history else { return }
+    let next = outgoing.rows(in: history)
     guard next != lines || history.hasEarlier != showsEarlier else { return }
     reloadRows(next, earlier: history.hasEarlier, followTail: followTail)
   }

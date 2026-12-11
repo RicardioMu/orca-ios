@@ -2,6 +2,10 @@ import Foundation
 
 /// The posts, replies and typed activity the room can display, in history order.
 public struct BotGroupTranscriptRow: Equatable, Identifiable, Sendable {
+  public enum Delivery: Equatable, Sendable {
+    case sending, failed
+  }
+
   public enum Activity: Equatable, Sendable {
     case asked(from: String, to: String)
     case told(from: String, to: String)
@@ -19,6 +23,13 @@ public struct BotGroupTranscriptRow: Equatable, Identifiable, Sendable {
 
   public let id: String
   public let content: Content
+  public let delivery: Delivery?
+
+  fileprivate init(id: String, content: Content, delivery: Delivery? = nil) {
+    self.id = id
+    self.content = content
+    self.delivery = delivery
+  }
 
   public func continues(_ previous: Self?) -> Bool {
     switch (content, previous?.content) {
@@ -76,5 +87,61 @@ public struct BotGroupTranscriptRow: Equatable, Identifiable, Sendable {
       return .followedUp(bot: name)
     }
     return nil
+  }
+}
+
+/// Local sends for one room controller. Read and pagination state stay in the authoritative history.
+public struct BotGroupOutgoing {
+  public struct Send: Sendable {
+    public let id: UUID
+    public let text: String
+    fileprivate var delivery: BotGroupTranscriptRow.Delivery = .sending
+
+    fileprivate var key: String { id.uuidString.lowercased() }
+  }
+
+  private var pending: Send?
+  private var acknowledged: [String: BotGroupMessage] = [:]
+
+  public init() {}
+
+  public var isSending: Bool { pending?.delivery == .sending }
+
+  public mutating func begin(_ text: String) -> Send? {
+    guard !text.isEmpty, !isSending else { return nil }
+    let id = pending.flatMap { $0.text == text ? $0.id : nil } ?? UUID()
+    let send = Send(id: id, text: text)
+    pending = send
+    return send
+  }
+
+  public mutating func fail(_ id: UUID) -> Bool {
+    guard pending?.id == id else { return false }
+    pending?.delivery = .failed
+    return true
+  }
+
+  public mutating func acknowledge(_ message: BotGroupMessage) -> String? {
+    guard let pending, pending.key == message.id else { return nil }
+    self.pending = nil
+    acknowledged[message.id] = message
+    return pending.text
+  }
+
+  public mutating func reconcile(_ history: BotGroupHistory) -> String? {
+    for message in history.messages { acknowledged.removeValue(forKey: message.id) }
+    guard let pending, history.messages.contains(where: { $0.id == pending.key }) else { return nil }
+    self.pending = nil
+    return pending.text
+  }
+
+  public func rows(in history: BotGroupHistory) -> [BotGroupTranscriptRow] {
+    let messages = acknowledged.isEmpty
+      ? history.messages : (history.messages + Array(acknowledged.values)).sorted { $0.sequence < $1.sequence }
+    var rows = BotGroupTranscriptRow.rows(messages: messages, replies: history.replies)
+    if let pending {
+      rows.append(BotGroupTranscriptRow(id: "post:\(pending.key)", content: .owner(text: pending.text, time: nil), delivery: pending.delivery))
+    }
+    return rows
   }
 }

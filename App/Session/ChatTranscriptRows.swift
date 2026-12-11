@@ -490,10 +490,11 @@ final class UserMessageView: UIView {
 
   func show(
     text value: String, images sources: [ImageViewerController.Source] = [], at time: Double?, sending: Bool,
-    notice problem: String? = nil, scale: CGFloat = 1
+    notice problem: String? = nil, sendingStatus: String? = nil, scale: CGFloat = 1
   ) {
-    notice.text = problem
-    notice.isHidden = problem == nil
+    notice.text = problem ?? sendingStatus
+    notice.textColor = problem == nil ? Palette.textMuted : Palette.statusRed
+    notice.isHidden = notice.text == nil
     raw = value
     // A quote it opens with draws as its own block over the words.
     let parts = ChatQuote.split(value)

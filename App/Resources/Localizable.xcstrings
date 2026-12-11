@@ -26087,6 +26087,29 @@
         }
       }
     },
+    "bots.groups.sending": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送中…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "傳送中…"
+          }
+        }
+      }
+    },
     "bots.groups.startAConversationWithThisGroupMentionBots": {
       "extractionState": "manual",
       "localizations": {

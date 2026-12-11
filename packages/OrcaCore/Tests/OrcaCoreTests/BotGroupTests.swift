@@ -10,11 +10,13 @@ import Testing
     "threads": [["id": "thread", "title": "Test thread"]],
   ]
 
-  private static func post(_ sequence: Int, id: String? = nil, text: String = "Synthetic post") -> JSONValue {
-    [
-      "id": .string(id ?? "post-\(sequence)"), "groupId": "group", "threadId": "thread", "sequence": .number(Double(sequence)),
+  private static func post(_ sequence: Int, id: String? = nil, text: String = "Synthetic post", thread: String? = "thread") -> JSONValue {
+    var fields: [String: JSONValue] = [
+      "id": .string(id ?? "post-\(sequence)"), "groupId": "group", "sequence": .number(Double(sequence)),
       "createdAt": 1, "author": ["kind": "owner"], "text": .string(text), "turns": [],
     ]
+    if let thread { fields["threadId"] = .string(thread) }
+    return .object(fields)
   }
 
   private static func publishedReply(_ id: String, after: Int) -> JSONValue {
@@ -144,11 +146,22 @@ import Testing
     await connection.start()
     let api = HostAPI(connection: connection, clientId: "test-phone")
     let room = BotGroupRoom(groupId: "group", threadId: "thread")
-    let id = UUID()
-    await #expect(throws: ConnectionError.interrupted) {
-      try await api.sendToBotGroup(room, revision: 4, messageId: id, text: "@Sage Bot check this")
+    let history = try await BotGroupHistory.recent(retaining: nil) { _, _ in
+      try JSONValue.object(["group": Self.group, "messages": [], "hasEarlier": false]).decode()
     }
-    try await api.sendToBotGroup(room, revision: 5, messageId: id, text: "@Sage Bot check this")
+    var outgoing = BotGroupOutgoing()
+    let id = try #require(outgoing.begin("@Sage Bot check this")).id
+    await #expect(throws: ConnectionError.interrupted) {
+      _ = try await api.sendToBotGroup(room, revision: 4, messageId: id, text: "@Sage Bot check this")
+    }
+    let failed = outgoing.fail(id)
+    #expect(failed && outgoing.rows(in: history).last?.delivery == .failed)
+    let retry = try #require(outgoing.begin("@Sage Bot check this"))
+    #expect(retry.id == id && outgoing.rows(in: history).last?.delivery == .sending)
+    let receipt = try await api.sendToBotGroup(room, revision: 5, messageId: retry.id, text: retry.text)
+    let acknowledged = outgoing.acknowledge(receipt)
+    #expect(acknowledged == retry.text && outgoing.rows(in: history).count == 1)
+    #expect(outgoing.rows(in: history).last?.content == .owner(text: retry.text, time: 1))
     let sends = host.seenRequests.filter { $0["method"] == "bots.groups.send" }.compactMap { $0["params"] }
     #expect(sends.count == 2)
     #expect(sends.map { $0["revision"] } == [4, 5])
@@ -157,6 +170,88 @@ import Testing
         $0["text"] == "@Sage Bot check this" && $0["mentions"] == nil
     })
     await connection.close()
+  }
+
+  @MainActor @Test(arguments: [false, true]) func projectsSendWhileTheReceiptAndRecentReadAreDelayed(inThread: Bool) async throws {
+    let thread = inThread ? "thread" : nil
+    let text = inThread ? "@Sage Bot check this" : "Synthetic owner message"
+    let prior = inThread ? [Self.post(1)] : []
+    let sent = LockedBox<JSONValue?>(nil)
+    let staleRead = LockedBox<JSONValue?>(nil)
+    let page = LockedBox<[JSONValue]>(prior)
+    let holdsRead = LockedBox(false)
+    let host = FakeHost { request, socket in
+      switch request["method"]?.stringValue {
+      case "bots.groups.send": sent.set(request)
+      case "bots.groups.read":
+        if holdsRead.get() { staleRead.set(request) }
+        else { socket.succeed(request, ["group": Self.group, "messages": .array(page.get()), "hasEarlier": false]) }
+      default: socket.succeed(request, .null)
+      }
+    }
+    let connection = OrcaConnection(configuration: host.configuration(), dialer: host)
+    await connection.start()
+    let api = HostAPI(connection: connection, clientId: "test-phone")
+    let room = BotGroupRoom(groupId: "group", threadId: thread)
+    let initial = try await api.botGroupHistory(room, retaining: nil)
+    var outgoing = BotGroupOutgoing()
+    let send = try #require(outgoing.begin(text))
+    let key = send.id.uuidString.lowercased()
+    let sendTask = Task { try await api.sendToBotGroup(room, revision: 4, messageId: send.id, text: send.text) }
+    await eventually("a send awaiting its receipt") { sent.get() != nil }
+    let pending = try #require(outgoing.rows(in: initial).last)
+    #expect(pending.id == "post:\(key)" && pending.delivery == .sending)
+    #expect(pending.content == .owner(text: text, time: nil))
+    let request = try #require(sent.get())
+    #expect(request["params"]?["threadId"]?.stringValue == thread)
+
+    holdsRead.set(true)
+    let readTask = Task { try await api.botGroupHistory(room, retaining: initial) }
+    await eventually("a recent read awaiting a stale page") { staleRead.get() != nil }
+    let message = Self.post(2, id: key, text: text, thread: thread)
+    let socket = try #require(host.lastSocket)
+    socket.succeed(request, ["message": message])
+    let receipt = try await sendTask.value
+    #expect(receipt.sequence == 2)
+    let accepted = outgoing.acknowledge(receipt)
+    #expect(accepted == text && !outgoing.isSending)
+    #expect(outgoing.rows(in: initial).last?.id == pending.id)
+    #expect(outgoing.rows(in: initial).last?.delivery == nil)
+
+    socket.succeed(try #require(staleRead.get()), ["group": Self.group, "messages": .array(prior), "hasEarlier": false])
+    let stale = try await readTask.value
+    let staleAcknowledged = outgoing.reconcile(stale)
+    #expect(staleAcknowledged == nil && outgoing.rows(in: stale).last?.id == pending.id)
+
+    var published = try #require(message.objectValue)
+    published["turns"] = [["operationId": "turn", "botName": "Sage Bot", "reply": "Synthetic reply"]]
+    page.set(prior + [.object(published)])
+    holdsRead.set(false)
+    let latest = try await api.botGroupHistory(room, retaining: stale)
+    let readAcknowledged = outgoing.reconcile(latest)
+    #expect(readAcknowledged == nil)
+    let projected = outgoing.rows(in: latest)
+    #expect(projected.filter { $0.id == pending.id }.count == 1)
+    #expect(projected.last?.id == "turn:turn")
+    await connection.close()
+  }
+
+  @Test func readCanConfirmFirstAndTheLateReceiptCannotSettleAnotherSend() async throws {
+    var outgoing = BotGroupOutgoing()
+    let send = try #require(outgoing.begin("first"))
+    let stored = Self.post(1, id: send.id.uuidString.lowercased(), text: send.text)
+    let history = try await BotGroupHistory.recent(retaining: nil) { _, _ in
+      try JSONValue.object(["group": Self.group, "messages": [stored], "hasEarlier": false]).decode()
+    }
+    let accepted = outgoing.reconcile(history)
+    #expect(accepted == "first")
+    let second = try #require(outgoing.begin("second"))
+    let lateReceipt = outgoing.acknowledge(try stored.decode())
+    let lateFailure = outgoing.fail(send.id)
+    #expect(lateReceipt == nil && !lateFailure && outgoing.isSending)
+    let rows = outgoing.rows(in: history)
+    #expect(rows.count == 2)
+    #expect(rows.last?.id == "post:\(second.id.uuidString.lowercased())")
   }
 
   @Test func readsOnlyTheRequestedRoom() throws {

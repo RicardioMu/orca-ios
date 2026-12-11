@@ -75,7 +75,13 @@ final class BotGroupTranscriptCell: UITableViewCell {
     switch row.content {
     case let .owner(text, time):
       showName(String(localized: "bots.groups.you", defaultValue: "You"), scale: scale)
-      owner?.show(text: text, at: time, sending: false, scale: scale)
+      owner?.show(
+        text: text, at: time, sending: row.delivery == .sending,
+        notice: row.delivery == .failed
+          ? String(localized: "session.structuredSendDelivery.messageNotSent", defaultValue: "Message not sent") : nil,
+        sendingStatus: row.delivery == .sending
+          ? String(localized: "bots.groups.sending", defaultValue: "Sending…") : nil,
+        scale: scale)
     case let .reply(text, author, _, time, _):
       let label = author ?? String(localized: "bots.groups.unknownBot", defaultValue: "Bot")
       showName(label, scale: scale)
