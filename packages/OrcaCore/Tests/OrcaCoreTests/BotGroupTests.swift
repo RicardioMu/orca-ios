@@ -10,9 +10,11 @@ import Testing
     "threads": [["id": "thread", "title": "Test thread"]],
   ]
 
-  private static func post(_ sequence: Int, id: String? = nil, text: String = "Synthetic post", thread: String? = "thread") -> JSONValue {
+  private static func post(
+    _ sequence: Int, id: String? = nil, text: String = "Synthetic post", thread: String? = "thread", groupId: String = "group"
+  ) -> JSONValue {
     var fields: [String: JSONValue] = [
-      "id": .string(id ?? "post-\(sequence)"), "groupId": "group", "sequence": .number(Double(sequence)),
+      "id": .string(id ?? "post-\(sequence)"), "groupId": .string(groupId), "sequence": .number(Double(sequence)),
       "createdAt": 1, "author": ["kind": "owner"], "text": .string(text), "turns": [],
     ]
     if let thread { fields["threadId"] = .string(thread) }
@@ -363,31 +365,71 @@ import Testing
   @MainActor @Test func reopensCachedRoomsByHostAndThreadAndEvictsDeletedHistory() async throws {
     let main = BotGroupRoom(groupId: "group")
     let thread = BotGroupRoom(groupId: "group", threadId: "thread")
-    let listing = LockedBox<[JSONValue]>([Self.group])
+    let sameName = BotGroupRoom(groupId: "same-name")
+    var siblingFields = try #require(Self.group.objectValue)
+    siblingFields["id"] = "same-name"
+    let sibling = JSONValue.object(siblingFields)
+    let listing = LockedBox<[JSONValue]>([Self.group, sibling])
+    let holdRead = LockedBox(false)
+    let heldRead = LockedBox<JSONValue?>(nil)
+    let heldReconnectStatus = LockedBox<JSONValue?>(nil)
+    let capabilities: JSONValue = ["capabilities": [.string(HostCapability.botGroups)]]
     let host = FakeHost { request, socket in
       switch request["method"]?.stringValue {
-      case "status.get": socket.succeed(request, ["capabilities": [.string(HostCapability.botGroups)]])
+      case "status.get":
+        if socket.serial > 1 { heldReconnectStatus.set(request) }
+        else { socket.succeed(request, capabilities) }
       case "bots.groups.list": socket.succeed(request, ["groups": .array(listing.get())])
       case "bots.groups.read":
+        if holdRead.get() { return heldRead.set(request) }
         let thread = request["params"]?["threadId"]?.stringValue
-        let message = Self.post(1, text: thread ?? "main", thread: thread)
-        socket.succeed(request, ["group": Self.group, "messages": [message], "hasEarlier": false])
+        let groupId = request["params"]?["groupId"]?.stringValue ?? "group"
+        let message = Self.post(1, text: thread ?? groupId, thread: thread, groupId: groupId)
+        socket.succeed(request, ["group": groupId == "group" ? Self.group : sibling, "messages": [message], "hasEarlier": false])
       default: socket.succeed(request, [:])
       }
     }
     let offer = PairingOffer(endpoint: "ws://host.test:6768", deviceToken: "token", publicKeyB64: host.publicKeyB64)
     let session = HostSession(host: PairedHost(name: "Synthetic desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
-    let otherSession = HostSession(host: PairedHost(name: "Other synthetic desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
+    #expect(session.cachedBotGroupHistory(main) == nil)
+    #expect(session.cachedBotGroupHistory(thread) == nil)
     session.start()
     await eventually("the complete group list") { session.botGroupListingState == .ready(incomplete: false) }
     let mainHistory = try await session.api.botGroupHistory(main, retaining: nil)
     let threadHistory = try await session.api.botGroupHistory(thread, retaining: nil)
+    let siblingHistory = try await session.api.botGroupHistory(sameName, retaining: nil)
     session.rememberBotGroupHistory(mainHistory, room: main)
     session.rememberBotGroupHistory(threadHistory, room: thread)
-    #expect(session.cachedBotGroupHistory(main)?.messages.first?.text == "main")
+    session.rememberBotGroupHistory(siblingHistory, room: sameName)
+    session.rememberBotGroupHistory(threadHistory, room: main)
+    #expect(session.cachedBotGroupHistory(main)?.messages.first?.text == "group")
     #expect(session.cachedBotGroupHistory(thread)?.messages.first?.text == "thread")
-    #expect(otherSession.cachedBotGroupHistory(main) == nil)
-    #expect(host.seenRequests.filter { $0["method"] == "bots.groups.read" }.count == 2)
+    #expect(session.cachedBotGroupHistory(sameName)?.messages.first?.text == "same-name")
+    let otherHost = HostSession(host: PairedHost(name: "Other desktop", offer: offer), clientId: "test-phone", dialer: host, logStore: nil)
+    #expect(otherHost.cachedBotGroupHistory(main) == nil)
+    #expect(host.seenRequests.filter { $0["method"] == "bots.groups.read" }.count == 3)
+
+    holdRead.set(true)
+    let refresh = Task { try await session.api.botGroupHistory(thread, retaining: threadHistory) }
+    await eventually("the reopened thread's delayed refresh") { heldRead.get() != nil }
+    #expect(session.cachedBotGroupHistory(thread)?.messages.map(\.text) == ["thread"])
+    let request = try #require(heldRead.get())
+    let socket = try #require(host.lastSocket)
+    socket.succeed(request, ["group": Self.group, "messages": [Self.post(1, text: "thread"), Self.post(2, text: "missed reply")], "hasEarlier": false])
+    let refreshed = try await refresh.value
+    session.rememberBotGroupHistory(refreshed, room: thread)
+    #expect(session.cachedBotGroupHistory(thread)?.messages.map(\.text) == ["thread", "missed reply"])
+
+    holdRead.set(false)
+    socket.drop()
+    await eventually("a disconnected room") { session.connectionState != .connected }
+    #expect(session.cachedBotGroupHistory(thread)?.messages.last?.text == "missed reply")
+    await eventually("the next connection awaiting capability checks") { heldReconnectStatus.get() != nil }
+    #expect(!session.canReadBotGroups)
+    #expect(session.cachedBotGroupHistory(thread)?.messages.last?.text == "missed reply")
+    let newSocket = try #require(host.lastSocket)
+    newSocket.succeed(try #require(heldReconnectStatus.get()), capabilities)
+    await eventually("the reconnected host is ready for room reads") { session.canReadBotGroups }
 
     var group = try #require(Self.group.objectValue)
     group["threads"] = [["unexpected": true]]
@@ -402,8 +444,15 @@ import Testing
     await eventually("the thread removal") { !session.isBotGroupRoomAvailable(thread) }
     #expect(session.cachedBotGroupHistory(thread) == nil)
     #expect(session.cachedBotGroupHistory(main) != nil)
-    session.stop()
+    listing.set([sibling])
+    session.nudge()
+    await eventually("the group removal") { !session.isBotGroupRoomAvailable(main) }
     #expect(session.cachedBotGroupHistory(main) == nil)
+    #expect(session.cachedBotGroupHistory(sameName) != nil)
+    session.stop()
+    #expect(session.cachedBotGroupHistory(sameName) == nil)
+    let replacement = HostSession(host: PairedHost(name: "Synthetic desktop", offer: offer), clientId: "other-account", dialer: host, logStore: nil)
+    #expect(replacement.cachedBotGroupHistory(main) == nil)
   }
 
   @Test func scopesGroupChangesAndKeepsUnscopedReconnectInvalidations() {
