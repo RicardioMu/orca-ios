@@ -77,6 +77,7 @@ extension HostAPI {
 
   /// Uploads a file into the chat's attachment store and returns its host path, for an `@path` reference.
   public func uploadFile(_ data: Data, name: String, sessionId: String, progress: (@Sendable (Double) -> Void)? = nil) async throws -> String {
+    try Task.checkCancellation()
     guard data.count <= AttachmentLimits.maxFileBytes else {
       throw AttachmentError.tooLarge
     }
@@ -87,12 +88,15 @@ extension HostAPI {
       throw AttachmentError.uploadRefused
     }
     do {
+      try Task.checkCancellation()
       // Offsets here count decoded bytes, and even an empty file needs one append.
       try await sendChunks(data.base64EncodedString(), progress: progress) { offset, chunk in
+        try Task.checkCancellation()
         _ = try await connection.request(
           "agentSessionAttachment.uploadAppend",
           ["uploadId": .string(uploadId), "offset": .number(Double(offset / 4 * 3)), "contentBase64": .string(chunk)])
       }
+      try Task.checkCancellation()
       guard let path = try await connection.request("agentSessionAttachment.uploadCommit", ["uploadId": .string(uploadId)])["path"]?.stringValue else {
         throw AttachmentError.uploadRefused
       }
@@ -119,7 +123,7 @@ extension HostAPI {
 public enum ChatMessageBody {
   /// A file reference as agents read it: bare when it can be, quoted when the path needs it.
   public static func fileReference(_ path: String) -> String {
-    if !path.contains(where: { $0.isWhitespace || $0 == "@" }) {
+    if path.first != "\"", path.first != "'", !path.contains(where: { $0.isWhitespace || $0 == "@" }) {
       return "@\(path)"
     }
     if !path.contains("\"") {
@@ -154,4 +158,27 @@ public enum ChatMessageBody {
     }
     return ["kind": "message", "role": "user", "blocks": .array(blocks)]
   }
+}
+
+public struct BotGroupPost: Equatable, Sendable {
+  public let text: String
+  public let imagePaths: [String]
+  let imageNames: [String]
+
+  public init(text: String, attachments: [OutgoingAttachment]) throws {
+    let images = attachments.filter { $0.kind == .image }
+    try Self.validateImageLimits(images)
+    guard attachments.allSatisfy({ $0.uploadedPath?.isEmpty == false }) else { throw AttachmentError.uploadRefused }
+    self.text = ChatMessageBody.text(text, filePaths: attachments.filter { $0.kind == .file }.compactMap(\.uploadedPath))
+    imagePaths = images.compactMap(\.uploadedPath)
+    imageNames = images.map(\.name)
+  }
+
+  public static func validateImageLimits(_ attachments: [OutgoingAttachment]) throws {
+    let images = attachments.filter { $0.kind == .image }
+    guard images.count <= AttachmentLimits.maxImagesPerMessage else { throw AttachmentError.tooMany }
+    guard images.reduce(0, { $0 + $1.data.count }) <= 64 * 1024 * 1024 else { throw AttachmentError.tooLarge }
+  }
+
+  var preview: String { ([text] + imageNames).filter { !$0.isEmpty }.joined(separator: "\n") }
 }

@@ -21,6 +21,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   var onOpenImages: (([UIImage], Int) -> Void)?
   /// Something the composer can't do, said by its screen.
   var onError: ((String) -> Void)?
+  var onAttachmentEdit: (() -> Void)?
   private var dictationBase = ""
 
   let textView = ComposerTextView()
@@ -35,6 +36,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   private let container = UIVisualEffectView(effect: UIGlassContainerEffect())
   private let surface = UIVisualEffectView()
   private let attach = UIButton(configuration: .glass())
+  private let mention = UIButton(configuration: .glass())
   let modelChip = UIButton(configuration: .glass())
   /// Where hints about sending point.
   var sendAnchor: UIView { sendButton }
@@ -66,6 +68,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   private let groupPlaceholder: String?
   private var sendAvailable = true
   private var sending = false
+  private var groupAttachmentNotice: String?
 
   init(groupPlaceholder: String? = nil) {
     self.groupPlaceholder = groupPlaceholder
@@ -111,6 +114,9 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     attach.menu = UIMenu(children: [
       UIDeferredMenuElement.uncached { [weak self] completion in
         guard let self else { return completion([]) }
+        if let groupAttachmentNotice {
+          return completion([UIAction(title: groupAttachmentNotice, attributes: .disabled) { _ in }])
+        }
         completion(self.attachChoices().map { choice in
           UIAction(title: choice.title, image: choice.image) { [weak self] _ in
             if choice.morphs, let self { ChatAttachMenu.lastFrame = self.attach.convert(self.attach.bounds, to: nil) }
@@ -124,11 +130,12 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
       textView.onPasteText = { [weak self] text in self?.add([AttachmentIntake.textFile(text)]) }
       addInteraction(UIDropInteraction(delegate: self))
     } else {
-      attach.menu = nil
-      attach.accessibilityLabel = String(localized: "bots.groups.mention", defaultValue: "Mention a bot")
+      mention.showsMenuAsPrimaryAction = true
+      mention.accessibilityLabel = String(localized: "bots.groups.mention", defaultValue: "Mention a bot")
       textView.font = .preferredFont(forTextStyle: .body)
       textView.adjustsFontForContentSizeCategory = true
     }
+    mention.isHidden = true
 
     attachmentStrip.showsHorizontalScrollIndicator = false
     attachmentStrip.translatesAutoresizingMaskIntoConstraints = false
@@ -157,7 +164,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     // Holding send while the agent works offers the other way to send (MobileNativeChatSendButton.tsx).
     sendButton.addInteraction(UIContextMenuInteraction(delegate: self))
 
-    [attach, modelChip, rowSpacer, contextRing, mic, sendButton].forEach { row.addArrangedSubview($0) }
+    [attach, modelChip, rowSpacer, contextRing, mention, mic, sendButton].forEach { row.addArrangedSubview($0) }
     row.axis = .horizontal
     row.alignment = .center
     row.spacing = Spacing.sm
@@ -275,16 +282,22 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   /// At rest the + is a bare glyph inside the bar; while writing it sits on its own glass.
   private func styleAttach(collapsed: Bool) {
     var configuration: UIButton.Configuration = collapsed ? .plain() : .glass()
-    configuration.image = (groupPlaceholder == nil ? Lucide.plus : .atSign).image(size: 20, strokeWidth: 2)
+    configuration.image = Lucide.plus.image(size: 20, strokeWidth: 2)
     configuration.baseForegroundColor = Palette.textPrimary
     configuration.cornerStyle = .capsule
     configuration.contentInsets = .init(top: 10, leading: 10, bottom: 10, trailing: 10)
     attach.configuration = configuration
+    configuration.image = Lucide.atSign.image(size: 20, strokeWidth: 2)
+    mention.configuration = configuration
+  }
+
+  private var shouldCollapse: Bool {
+    !textView.isFirstResponder && fullScreenProgress == 0 && (groupPlaceholder == nil || (attachments.isEmpty && reading == 0))
   }
 
   private func updateCollapsed(animated: Bool) {
     // Resting means not being written in: a draft rests too, as one line of its words.
-    let collapse = !textView.isFirstResponder && fullScreenProgress == 0
+    let collapse = shouldCollapse
     guard collapse != isCollapsed || expandedSet.first?.isActive == collapse else { return }
     isCollapsed = collapse
     styleAttach(collapsed: collapse)
@@ -292,7 +305,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
       NSLayoutConstraint.deactivate(collapse ? self.expandedSet + [self.textTop, self.textUnderChips] : self.collapsedSet)
       NSLayoutConstraint.activate(collapse ? self.collapsedSet : self.expandedSet)
       if !collapse {
-        let chips = !self.attachments.isEmpty
+        let chips = !self.attachments.isEmpty || self.reading > 0
         self.textTop.isActive = !chips
         self.textUnderChips.isActive = chips
       }
@@ -391,12 +404,16 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     self.sending = sending
     // A draft remains editable while offline and stays in the field until acknowledged.
     textView.isEditable = !sending
+    attach.isEnabled = !sending
+    mention.isEnabled = !sending
     refresh()
   }
 
+  func setGroupAttachmentNotice(_ message: String?) { groupAttachmentNotice = message }
+
   func setMentionMenu(_ menu: UIMenu?) {
-    attach.menu = menu
-    attach.isEnabled = menu != nil && !sending
+    mention.menu = menu
+    mention.isHidden = menu == nil
   }
 
   func insertMention(_ name: String) {
@@ -452,7 +469,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     // over the field's own text, which goes clear so a tap still lands in the field.
     let summarizing = isCollapsed && (!currentText.isEmpty || !attachments.isEmpty)
     textView.textColor = summarizing ? .clear : Palette.textPrimary
-    attachmentStrip.isHidden = isCollapsed || attachments.isEmpty
+    attachmentStrip.isHidden = isCollapsed || (attachments.isEmpty && (groupPlaceholder == nil || reading == 0))
     if summarizing {
       let words = currentText.replacingOccurrences(of: "\n", with: " ")
       var files = attachments.isEmpty && reading == 0 ? nil : "📎 \(attachments.count + reading)"
@@ -470,7 +487,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     let action: Action = !currentText.isEmpty || !attachments.isEmpty ? .send : working ? .stop : .dictate
     sendButton.set(sending ? .loading : action)
     // Held until every attachment is on the host.
-    let waitingForUpload = action == .send && (!uploading.isEmpty || reading > 0)
+    let waitingForUpload = action == .send && (reading > 0 || attachments.contains { $0.uploadedPath == nil })
     let unavailableGroupSend = groupPlaceholder != nil && action == .send && !sendAvailable
     sendButton.alpha = readOnlyPlaceholder != nil || waitingForUpload || (unavailableGroupSend && !sending) ? 0.4 : 1
     if groupPlaceholder != nil {
@@ -479,7 +496,7 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     }
     // Full screen holds its height; the drag owns it.
     guard fullScreenProgress == 0 else { return }
-    if isCollapsed != !textView.isFirstResponder {
+    if isCollapsed != shouldCollapse {
       DispatchQueue.main.async { self.updateCollapsed(animated: true) }
     }
     if isCollapsed {
@@ -526,7 +543,8 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   private func send(queue: Bool) {
     let text = textView.text ?? ""
     guard sendAvailable, !sending, !currentText.isEmpty || !attachments.isEmpty else { return }
-    if let waiting = attachments.first(where: { uploading.contains($0.id) }) ?? (reading > 0 ? attachments.first : nil) {
+    if !failedGroupUploads.isEmpty { return }
+    if let waiting = attachments.first(where: { uploadTasks[$0.id] != nil }) ?? (reading > 0 ? attachments.first : nil) {
       UINotificationFeedbackGenerator().notificationOccurred(.warning)
       onError?(String(format: String(localized: "bots.failures.attachmentUploading", defaultValue: "%1$@ is still uploading."), waiting.name))
       return
@@ -548,6 +566,10 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
 
   /// Puts a saved draft back, without raising the keyboard.
   func restore(text: String, attachments saved: [OutgoingAttachment]) {
+    if groupPlaceholder != nil {
+      let kept = Set(saved.map(\.id))
+      for id in Set(uploadTasks.keys).union(failedGroupUploads).subtracting(kept) { cancelUpload(id) }
+    }
     textView.text = text
     attachments = saved
     saved.forEach(startUpload)
@@ -603,45 +625,103 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   /// Uploads an attachment to the host, reporting progress; set by the chat.
   var upload: ((OutgoingAttachment, @escaping @Sendable (Double) -> Void) async throws -> String)?
   /// Attachments on their way to the host; the message can't go until they're there.
-  private var uploading: Set<UUID> = []
+  private var uploadTasks: [UUID: Task<Void, Never>] = [:]
+  private var lastGroupUpload: Task<Void, Never>?
+  private var failedGroupUploads: Set<UUID> = []
+  private var uploadProgress: [UUID: Float] = [:]
+  private var progressViews: [UUID: UIProgressView] = [:]
   /// Picks still being read off the device (a video from Photos takes a moment), each a spinning chip.
   private var reading = 0 { didSet { drawAttachments() } }
 
   func add(_ new: [OutgoingAttachment]) {
     guard !new.isEmpty else { return }
+    if groupPlaceholder != nil {
+      guard !sending else { return }
+      if let groupAttachmentNotice {
+        onError?(groupAttachmentNotice)
+        return
+      }
+      do { try BotGroupPost.validateImageLimits(attachments + new) }
+      catch {
+        onError?(ChatSessionModel.uploadFailure(error))
+        return
+      }
+      onAttachmentEdit?()
+    }
     attachments += new
     new.forEach(startUpload)
     refresh()
   }
 
   /// Shows a spinning chip while `load` reads the picked items, then adds them.
-  func adding(_ load: @escaping () async -> [OutgoingAttachment]) {
+  func adding(expectedCount: Int? = nil, _ load: @escaping () async -> [OutgoingAttachment]) {
     reading += 1
+    refresh()
     Task {
       let loaded = await load()
       reading -= 1
       add(loaded)
+      if let expectedCount, loaded.count < expectedCount { onError?(Self.unreadableAttachment) }
+      refresh()
     }
   }
 
+  static let unreadableAttachment = String(localized: "bots.groups.attachmentUnreadable", defaultValue: "Couldn’t open the attachment. Check the file and its size, then try again.")
+
   private func startUpload(_ attachment: OutgoingAttachment) {
-    guard attachment.uploadedPath == nil, !uploading.contains(attachment.id), let upload else { return }
+    guard attachment.uploadedPath == nil, uploadTasks[attachment.id] == nil, let upload else { return }
     let id = attachment.id
-    uploading.insert(id)
-    drawAttachments()
-    refresh()
-    Task {
+    let isGroup = groupPlaceholder != nil
+    // The attachment store limits simultaneous staged uploads, including those from other rooms.
+    let previous = isGroup ? lastGroupUpload : nil
+    if isGroup { uploadProgress[id] = 0 }
+    failedGroupUploads.remove(id)
+    let task = Task { [weak self] in
+      await previous?.value
+      guard !Task.isCancelled, self != nil else { return }
       do {
-        let path = try await upload(attachment) { _ in }
+        let path = try await upload(attachment) { [weak self] progress in
+          guard isGroup else { return }
+          Task { @MainActor in
+            guard let self, uploadProgress[id] != nil else { return }
+            uploadProgress[id] = Float(progress)
+            progressViews[id]?.setProgress(Float(progress), animated: true)
+          }
+        }
+        guard let self, !Task.isCancelled else { return }
         if let index = attachments.firstIndex(where: { $0.id == id }) { attachments[index].uploadedPath = path }
       } catch {
-        attachments.removeAll { $0.id == id }
+        guard let self, !Task.isCancelled else { return }
+        if isGroup { failedGroupUploads.insert(id) }
+        else { attachments.removeAll { $0.id == id } }
         onError?(ChatSessionModel.uploadFailure(error))
       }
-      uploading.remove(id)
+      guard let self, !Task.isCancelled else { return }
+      uploadTasks.removeValue(forKey: id)
+      uploadProgress.removeValue(forKey: id)
       drawAttachments()
       refresh()
     }
+    uploadTasks[id] = task
+    if isGroup { lastGroupUpload = task }
+    drawAttachments()
+    refresh()
+  }
+
+  private func cancelUpload(_ id: UUID) {
+    uploadTasks.removeValue(forKey: id)?.cancel()
+    failedGroupUploads.remove(id)
+    uploadProgress.removeValue(forKey: id)
+  }
+
+  private func retryUpload(_ attachment: OutgoingAttachment) {
+    guard !sending else { return }
+    if let groupAttachmentNotice {
+      onError?(groupAttachmentNotice)
+      return
+    }
+    onAttachmentEdit?()
+    startUpload(attachment)
   }
 
   private func take(_ providers: [NSItemProvider]) {
@@ -670,14 +750,14 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     rows.append(
       AttachChoice(
         title: String(localized: "session.nativeChatAttachActions.photos", defaultValue: "Photos"),
-        image: UIImage(systemName: "photo.on.rectangle"), morphs: isCollapsed
+        image: UIImage(systemName: "photo.on.rectangle"), morphs: groupPlaceholder == nil && isCollapsed
       ) { [weak self] in self?.onPickPhotos?() })
     rows.append(
       AttachChoice(
         title: String(localized: "session.nativeChatAttachActions.files", defaultValue: "Files"), image: UIImage(systemName: "paperclip")
       ) { [weak self] in self?.onPickFiles?() })
     let pasteboard = UIPasteboard.general
-    if pasteboard.hasImages || AttachmentIntake.canAttach(pasteboard.itemProviders) {
+    if groupPlaceholder == nil, pasteboard.hasImages || AttachmentIntake.canAttach(pasteboard.itemProviders) {
       rows.append(
         AttachChoice(
           title: String(localized: "session.accessoryKeys.pasteFromClipboard", defaultValue: "Paste from clipboard"),
@@ -691,12 +771,30 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
   var attachAnchor: UIView { attach }
 
   private func drawAttachments() {
+    progressViews.removeAll()
     attachmentRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
     for attachment in attachments {
       let chip = chip(for: attachment)
-      if uploading.contains(attachment.id) { Self.spin(over: chip, label: attachment.kind == .image
-        ? String(localized: "chat.composerAttachments.uploadingImage", defaultValue: "Uploading image")
-        : String(format: String(localized: "chat.composerAttachments.uploadingFile", defaultValue: "Uploading %1$@"), attachment.name)) }
+      if uploadTasks[attachment.id] != nil {
+        let label = attachment.kind == .image
+          ? String(localized: "chat.composerAttachments.uploadingImage", defaultValue: "Uploading image")
+          : String(format: String(localized: "chat.composerAttachments.uploadingFile", defaultValue: "Uploading %1$@"), attachment.name)
+        Self.spin(over: chip, label: label)
+        if let progress = uploadProgress[attachment.id] {
+          let bar = UIProgressView(progressViewStyle: .bar)
+          bar.progress = progress
+          bar.accessibilityLabel = label
+          bar.isUserInteractionEnabled = false
+          bar.translatesAutoresizingMaskIntoConstraints = false
+          chip.addSubview(bar)
+          NSLayoutConstraint.activate([
+            bar.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 4),
+            bar.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -4),
+            bar.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -4),
+          ])
+          progressViews[attachment.id] = bar
+        }
+      }
       attachmentRow.addArrangedSubview(chip)
     }
     for _ in 0..<reading {
@@ -806,8 +904,11 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
     close.contentInsets = .init(top: 4, leading: 4, bottom: 4, trailing: 4)
     let id = attachment.id
     let remove = UIButton(configuration: close, primaryAction: UIAction { [weak self] _ in
-      self?.attachments.removeAll { $0.id == id }
-      self?.refresh()
+      guard let self, !sending else { return }
+      if groupPlaceholder != nil { cancelUpload(id) }
+      attachments.removeAll { $0.id == id }
+      onAttachmentEdit?()
+      refresh()
     })
     remove.accessibilityLabel = String(localized: "common.remove", defaultValue: "Remove")
     remove.translatesAutoresizingMaskIntoConstraints = false
@@ -816,6 +917,19 @@ final class ChatComposerView: UIView, UITextViewDelegate, UIDropInteractionDeleg
       remove.topAnchor.constraint(equalTo: chip.topAnchor, constant: 3),
       remove.trailingAnchor.constraint(equalTo: chip.trailingAnchor, constant: -3),
     ])
+    if failedGroupUploads.contains(id) {
+      var warning = close
+      warning.image = UIImage(systemName: "arrow.clockwise", withConfiguration: UIImage.SymbolConfiguration(pointSize: 16))
+      warning.baseBackgroundColor = Palette.statusRed
+      let retry = UIButton(configuration: warning, primaryAction: UIAction { [weak self] _ in self?.retryUpload(attachment) })
+      retry.accessibilityLabel = String(localized: "bots.groups.retryAttachment", defaultValue: "Retry attachment upload")
+      retry.translatesAutoresizingMaskIntoConstraints = false
+      chip.addSubview(retry)
+      NSLayoutConstraint.activate([
+        retry.leadingAnchor.constraint(equalTo: chip.leadingAnchor, constant: 3),
+        retry.bottomAnchor.constraint(equalTo: chip.bottomAnchor, constant: -3),
+      ])
+    }
     return chip
   }
 

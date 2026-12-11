@@ -24700,6 +24700,98 @@
         }
       }
     },
+    "bots.groups.attachmentUnreadable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t open the attachment. Check the file and its size, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法打开附件。请检查文件和大小后重试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無法打開附件。請檢查檔案和大小後重試。"
+          }
+        }
+      }
+    },
+    "bots.groups.attachmentsHostTooOld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update the desktop to attach files in group chats."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新桌面端后即可在群聊中添加附件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新桌面版後即可在群組對話中加入附件。"
+          }
+        }
+      }
+    },
+    "bots.groups.attachmentsNeedLocalBot": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add a Bot from this desktop to attach files in this room."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加此桌面上的 Bot 后即可在这里附加文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加入此桌面上的機器人後即可在這裡附加檔案。"
+          }
+        }
+      }
+    },
+    "bots.groups.attachmentsWaitForDesktop": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect to the desktop and open the group to attach files."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接桌面并打开群聊后即可添加附件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連線到桌面並打開群組對話後即可加入附件。"
+          }
+        }
+      }
+    },
     "bots.groups.back": {
       "extractionState": "manual",
       "localizations": {
@@ -26066,6 +26158,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "此群聊無法使用。"
+          }
+        }
+      }
+    },
+    "bots.groups.retryAttachment": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry attachment upload"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试上传附件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重試上傳附件"
           }
         }
       }

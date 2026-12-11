@@ -14,8 +14,22 @@ enum BotGroupPreview {
     controller.title = group.name
     controller.showPreview(
       messages: posts, keyboard: arguments.contains("--preview-group-keyboard"),
-      atTop: arguments.contains("--preview-group-top"))
+      atTop: arguments.contains("--preview-group-top"),
+      attachments: arguments.contains("--preview-group-attachments") ? Self.attachments() : [])
     return controller
+  }
+
+  private static func attachments() -> [OutgoingAttachment] {
+    let picture = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { context in
+      UIColor.systemBlue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+      UIColor.white.setFill()
+      context.cgContext.fillEllipse(in: CGRect(x: 17, y: 17, width: 30, height: 30))
+    }.pngData() ?? Data()
+    return [
+      OutgoingAttachment(kind: .image, name: "Synthetic.png", data: picture, uploadedPath: "/preview/Synthetic.png"),
+      OutgoingAttachment(kind: .file, name: "Field Notes @ Lab.txt", data: Data("Synthetic file".utf8), uploadedPath: "/preview/Field Notes @ Lab.txt"),
+    ]
   }
 
   private static let fixtures: JSONValue = [

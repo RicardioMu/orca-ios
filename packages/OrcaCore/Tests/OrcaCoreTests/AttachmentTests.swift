@@ -83,6 +83,8 @@ import Testing
     #expect(ChatMessageBody.fileReference("/a/with space.txt") == #"@"/a/with space.txt""#)
     #expect(ChatMessageBody.fileReference(#"/a/say "hi".txt"#) == #"@'/a/say "hi".txt'"#)
     #expect(ChatMessageBody.fileReference(#"/a/it's "x".txt"#) == #"@"/a/it's \"x\".txt""#)
+    #expect(ChatMessageBody.fileReference("/a/@lab.pdf") == #"@"/a/@lab.pdf""#)
+    #expect(ChatMessageBody.fileReference("'notes.pdf") == #"@"'notes.pdf""#)
 
     #expect(ChatMessageBody.text("look  \n", filePaths: ["/a.pdf", "/b c.txt"]) == "look\n@/a.pdf @\"/b c.txt\"")
     #expect(ChatMessageBody.text("  ", filePaths: ["/a.pdf"]) == "@/a.pdf")
@@ -91,6 +93,39 @@ import Testing
     #expect(
       ChatMessageBody.send(text: "see", filePaths: [], imagePaths: ["/i.png"])
         == ["kind": "message", "role": "user", "blocks": [["type": "text", "text": "see"], ["type": "image-ref", "path": "/i.png"]]])
+  }
+
+  @Test func buildsAnImageOnlyGroupPostAndRejectsUnuploadedFiles() throws {
+    let picture = OutgoingAttachment(kind: .image, name: "Preview.png", data: Data([1]), uploadedPath: "/store/Preview.png")
+    let post = try BotGroupPost(text: "", attachments: [picture])
+    #expect(post.text.isEmpty && post.imagePaths == ["/store/Preview.png"] && post.preview == "Preview.png")
+    let file = OutgoingAttachment(kind: .file, name: "Missing.pdf", data: Data([1]))
+    #expect(throws: AttachmentError.uploadRefused) { try BotGroupPost(text: "review", attachments: [file]) }
+    #expect(throws: AttachmentError.tooMany) {
+      try BotGroupPost.validateImageLimits(Array(repeating: picture, count: AttachmentLimits.maxImagesPerMessage + 1))
+    }
+  }
+
+  @MainActor @Test func cancellingTheFileUploadAbortsBeforeCommit() async throws {
+    let held = LockedBox<JSONValue?>(nil)
+    let host = FakeHost { request, socket in
+      switch request["method"]?.stringValue {
+      case "agentSessionAttachment.uploadStart": socket.succeed(request, ["uploadId": "synthetic-upload"])
+      case "agentSessionAttachment.uploadAppend": held.set(request)
+      default: socket.succeed(request, .null)
+      }
+    }
+    let api = await Self.api(host)
+    let task = Task { try await api.uploadFile(Data([1]), name: "Synthetic.txt", sessionId: "bot-group-member-room") }
+    await eventually("the staged chunk") { held.get() != nil }
+    task.cancel()
+    let socket = try #require(host.lastSocket)
+    socket.succeed(try #require(held.get()), .null)
+    await #expect(throws: CancellationError.self) { _ = try await task.value }
+    _ = try await api.connection.request("flush")
+    #expect(host.seenRequests.contains { $0["method"] == "agentSessionAttachment.uploadAbort" })
+    #expect(!host.seenRequests.contains { $0["method"] == "agentSessionAttachment.uploadCommit" })
+    await api.connection.close()
   }
 
   @Test func downloadsPiecesInParallelIntoTheirPlaces() async throws {

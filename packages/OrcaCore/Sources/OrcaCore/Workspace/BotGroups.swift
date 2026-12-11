@@ -4,6 +4,7 @@ import Foundation
 public struct BotGroup: Decodable, Sendable, Equatable, Identifiable {
   public struct Member: Decodable, Sendable, Equatable {
     public let botId: String
+    let sessionId: String?
   }
 
   public struct RemoteMember: Decodable, Sendable, Equatable {
@@ -209,6 +210,15 @@ public struct BotGroupHistory: Sendable {
   public let replies: [BotGroupReply]
   public let hasEarlier: Bool
 
+  /// A room read supplies that room's own sessions, including when it is a thread.
+  public var attachmentSessionId: String? {
+    group.members.lazy.compactMap(\.sessionId).first { $0.hasPrefix("bot-group-member-") && $0 != "bot-group-member-" }
+  }
+
+  public static func supportsAttachments(on host: HostStatus?) -> Bool {
+    host?.supports(HostCapability.botGroupAttachments) == true && host?.supports(HostCapability.phoneAttachments) == true
+  }
+
   typealias Read = (Int?, BotGroupReplyRange?) async throws -> BotGroupPage
 
   /// Re-read the visible window from the newest page back. This also bridges a reconnect with
@@ -324,13 +334,16 @@ extension HostAPI {
     return page
   }
 
-  public func sendToBotGroup(_ room: BotGroupRoom, revision: Int, messageId: UUID, text: String) async throws -> BotGroupMessage {
+  public func sendToBotGroup(
+    _ room: BotGroupRoom, revision: Int, messageId: UUID, text: String, images: [String] = []
+  ) async throws -> BotGroupMessage {
     struct Result: Decodable { let message: BotGroupMessage }
     var params = room.params
     params["revision"] = .number(Double(revision))
     params["messageId"] = .string(messageId.uuidString.lowercased())
     // The desktop parses @Name and @everyone out of the post's text against its current roster.
     params["text"] = .string(text)
+    if !images.isEmpty { params["images"] = .array(images.map(JSONValue.string)) }
     let result: Result = try await connection.request("bots.groups.send", .object(params)).decode()
     guard room.contains(result.message), result.message.id == messageId.uuidString.lowercased(),
       result.message.author.kind == "owner"

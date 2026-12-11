@@ -1,5 +1,7 @@
 import OrcaCore
+import PhotosUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// A room is tied to the paired host that listed it, including when another host has the same group ID.
 final class BotGroupViewController: UIViewController, UITableViewDataSource, UITableViewDelegate {
@@ -22,6 +24,8 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private var measuredHeights: [String: CGFloat] = [:]
   private var sizingCells: [BotGroupTranscriptCell.Kind: BotGroupTranscriptCell] = [:]
   private var renderedBots: [Bot] = []
+  private var attachmentSessionId: String?
+  private var attachmentError: String?
   private var mentionToken: ComposerToken?
   private let links = ChatLinkHandler()
   private var resolvingPath = false
@@ -29,12 +33,16 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   private var preview = false
   private var previewOpensKeyboard = false
 
-  func showPreview(messages: [BotGroupMessage], keyboard: Bool, atTop: Bool) {
+  func showPreview(messages: [BotGroupMessage], keyboard: Bool, atTop: Bool, attachments: [OutgoingAttachment]) {
     preview = true
     previewOpensKeyboard = keyboard
     loadViewIfNeeded()
     status.isHidden = true
     composer.setGroupSendState(available: true, sending: false)
+    if !attachments.isEmpty {
+      composer.setMentionMenu(UIMenu(children: [UIAction(title: "Avery") { [weak self] _ in self?.composer.insertMention("Avery") }]))
+      composer.restore(text: "", attachments: attachments)
+    }
     followsTail = !atTop
     reloadRows(BotGroupTranscriptRow.rows(messages: messages, replies: []), earlier: true, followTail: !atTop)
   }
@@ -122,10 +130,28 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
       suggestions.bottomAnchor.constraint(equalTo: composer.topAnchor),
     ])
     view.keyboardLayoutGuide.usesBottomSafeArea = true
-    composer.onSend = { [weak self] text, _, _ in self?.send(text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    composer.onSend = { [weak self] text, attachments, _ in self?.send(text, attachments: attachments) }
     composer.onError = { [weak self] error in
-      self?.sendError = error
+      self?.attachmentError = error
       self?.updateControls()
+    }
+    composer.onAttachmentEdit = { [weak self] in
+      self?.attachmentError = nil
+      self?.updateControls()
+    }
+    composer.onPickPhotos = { [weak self] in self?.pickPhotos() }
+    composer.onTakePhoto = { [weak self] in self?.takePhoto() }
+    composer.onPickFiles = { [weak self] in self?.pickFiles() }
+    composer.onOpenImages = { [weak self] images, index in
+      self?.present(ImageViewerController(sources: images.map { .image($0) }, index: index), animated: true)
+    }
+    composer.upload = { [weak self] attachment, progress in
+      guard let self, let member = attachmentSessionId, let connectedAt = session.lastConnectedAt else {
+        throw AttachmentError.unsupportedByHost
+      }
+      let path = try await session.api.uploadFile(attachment.data, name: attachment.name, sessionId: member, progress: progress)
+      guard session.lastConnectedAt == connectedAt, attachmentSessionId == member else { throw ConnectionError.interrupted }
+      return path
     }
     composer.fullTextHeight = { [weak self] in
       guard let self else { return 0 }
@@ -227,12 +253,13 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     let connected = session.connectionState == .connected
     let unavailable = session.botGroupListingState == .unavailable || session.connectionState == .authFailed
     if unavailable, history != nil { clearHistory() }
+    updateAttachmentAvailability()
     composer.setGroupSendState(available: session.canReadBotGroups && history != nil, sending: outgoing.isSending)
     if unavailable {
       status.text = String(localized: "bots.groups.roomUnavailable", defaultValue: "This group chat is unavailable.")
     } else if !connected {
       status.text = String(localized: "bots.groups.offline", defaultValue: "Waiting for the desktop…")
-    } else if let error = sendError ?? readError {
+    } else if let error = attachmentError ?? sendError ?? readError {
       status.text = error
     } else if history == nil {
       status.text = String(localized: "bots.groups.loading", defaultValue: "Loading messages…")
@@ -269,6 +296,22 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
       items.append(threadsItem)
     }
     navigationItem.rightBarButtonItems = items
+  }
+
+  private func updateAttachmentAvailability() {
+    let member = history?.attachmentSessionId
+    let notice: String?
+    if !session.canReadBotGroups || history == nil {
+      notice = String(localized: "bots.groups.attachmentsWaitForDesktop", defaultValue: "Connect to the desktop and open the group to attach files.")
+    } else if !BotGroupHistory.supportsAttachments(on: session.status) {
+      notice = String(localized: "bots.groups.attachmentsHostTooOld", defaultValue: "Update the desktop to attach files in group chats.")
+    } else if member == nil {
+      notice = String(localized: "bots.groups.attachmentsNeedLocalBot", defaultValue: "Add a Bot from this desktop to attach files in this room.")
+    } else {
+      notice = nil
+    }
+    attachmentSessionId = notice == nil ? member : nil
+    composer.setGroupAttachmentNotice(notice)
   }
 
   private var mentionChoices: [ChatSuggestionPanel.Row] {
@@ -322,8 +365,8 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
           readError = nil
           history = next
           group = next.group
-          if let text = outgoing.reconcile(next) {
-            clearSentDraft(text)
+          if let post = outgoing.reconcile(next) {
+            clearSentDraft(post)
           }
           render(followTail: !earlier)
         }
@@ -355,15 +398,32 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     history = nil
     outgoing = BotGroupOutgoing()
     sendError = nil
+    attachmentError = nil
+    attachmentSessionId = nil
     composer.restore(text: "", attachments: [])
     suggestions.show([])
     reloadRows([], earlier: false, followTail: false)
   }
 
-  private func send(_ text: String) {
-    guard let history, session.canReadBotGroups, let send = outgoing.begin(text) else { return }
+  private func send(_ text: String, attachments: [OutgoingAttachment]) {
+    guard let history, session.canReadBotGroups else { return }
+    if !attachments.isEmpty && attachmentSessionId == nil {
+      attachmentError = String(localized: "bots.failures.groupAttachmentsUnavailable", defaultValue: "This computer can't take attachments right now. Try sending again in a moment.")
+      updateControls()
+      return
+    }
+    let post: BotGroupPost
+    do {
+      post = try BotGroupPost(text: text.trimmingCharacters(in: .whitespacesAndNewlines), attachments: attachments)
+    } catch {
+      attachmentError = ChatSessionModel.uploadFailure(error)
+      updateControls()
+      return
+    }
+    guard let send = outgoing.begin(post) else { return }
     followsTail = true
     sendError = nil
+    attachmentError = nil
     render(followTail: true)
     updateControls()
     let api = session.api
@@ -371,7 +431,7 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     let revision = history.group.revision
     Task { [weak self] in
       do {
-        let message = try await api.sendToBotGroup(room, revision: revision, messageId: send.id, text: send.text)
+        let message = try await api.sendToBotGroup(room, revision: revision, messageId: send.id, text: post.text, images: post.imagePaths)
         guard let self, let accepted = outgoing.acknowledge(message) else { return }
         clearSentDraft(accepted)
       } catch {
@@ -393,9 +453,10 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
     }
   }
 
-  private func clearSentDraft(_ text: String) {
+  private func clearSentDraft(_ post: BotGroupPost) {
     sendError = nil
-    if composer.draftText.trimmingCharacters(in: .whitespacesAndNewlines) == text {
+    let draft = try? BotGroupPost(text: composer.draftText.trimmingCharacters(in: .whitespacesAndNewlines), attachments: composer.attachments)
+    if draft == post {
       composer.restore(text: "", attachments: [])
       updateMentionSuggestions(nil)
     }
@@ -557,5 +618,58 @@ final class BotGroupViewController: UIViewController, UITableViewDataSource, UIT
   func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
     tableView.deselectRow(at: indexPath, animated: true)
     if showsEarlier, indexPath.row == 0 { load(earlier: true) }
+  }
+}
+
+extension BotGroupViewController: PHPickerViewControllerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate,
+  UIDocumentPickerDelegate
+{
+  private func pickPhotos() {
+    var configuration = ChatPhotoPanel.configuration()
+    configuration.filter = .images
+    let picker = PHPickerViewController(configuration: configuration)
+    picker.delegate = self
+    present(picker, animated: true)
+  }
+
+  private func takePhoto() {
+    guard UIImagePickerController.isSourceTypeAvailable(.camera) else { return }
+    let picker = UIImagePickerController()
+    picker.sourceType = .camera
+    picker.delegate = self
+    present(picker, animated: true)
+  }
+
+  private func pickFiles() {
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+    picker.allowsMultipleSelection = true
+    picker.delegate = self
+    present(picker, animated: true)
+  }
+
+  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+    picker.dismiss(animated: true)
+    guard !results.isEmpty else { return }
+    let providers = results.map(\.itemProvider)
+    composer.adding(expectedCount: providers.count) { await AttachmentIntake.load(providers) }
+  }
+
+  func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+    picker.dismiss(animated: true)
+    guard let image = info[.originalImage] as? UIImage, let data = image.jpegData(compressionQuality: 0.9),
+      let attachment = AttachmentIntake.image(data, name: "Photo.jpg") else {
+      composer.onError?(ChatComposerView.unreadableAttachment)
+      return
+    }
+    composer.add([attachment])
+  }
+
+  func imagePickerControllerDidCancel(_ picker: UIImagePickerController) { picker.dismiss(animated: true) }
+
+  func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    guard !urls.isEmpty else { return }
+    composer.adding(expectedCount: urls.count) {
+      await Task.detached { urls.compactMap { AttachmentIntake.attachment(fromFile: $0) } }.value
+    }
   }
 }

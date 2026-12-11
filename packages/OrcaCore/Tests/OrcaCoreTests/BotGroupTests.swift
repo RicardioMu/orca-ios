@@ -150,18 +150,19 @@ import Testing
       try JSONValue.object(["group": Self.group, "messages": [], "hasEarlier": false]).decode()
     }
     var outgoing = BotGroupOutgoing()
-    let id = try #require(outgoing.begin("@Sage Bot check this")).id
+    let post = try BotGroupPost(text: "@Sage Bot check this", attachments: [])
+    let id = try #require(outgoing.begin(post)).id
     await #expect(throws: ConnectionError.interrupted) {
       _ = try await api.sendToBotGroup(room, revision: 4, messageId: id, text: "@Sage Bot check this")
     }
     let failed = outgoing.fail(id)
     #expect(failed && outgoing.rows(in: history).last?.delivery == .failed)
-    let retry = try #require(outgoing.begin("@Sage Bot check this"))
+    let retry = try #require(outgoing.begin(post))
     #expect(retry.id == id && outgoing.rows(in: history).last?.delivery == .sending)
-    let receipt = try await api.sendToBotGroup(room, revision: 5, messageId: retry.id, text: retry.text)
+    let receipt = try await api.sendToBotGroup(room, revision: 5, messageId: retry.id, text: retry.post.text)
     let acknowledged = outgoing.acknowledge(receipt)
-    #expect(acknowledged == retry.text && outgoing.rows(in: history).count == 1)
-    #expect(outgoing.rows(in: history).last?.content == .owner(text: retry.text, time: 1))
+    #expect(acknowledged == post && outgoing.rows(in: history).count == 1)
+    #expect(outgoing.rows(in: history).last?.content == .owner(text: post.text, time: 1))
     let sends = host.seenRequests.filter { $0["method"] == "bots.groups.send" }.compactMap { $0["params"] }
     #expect(sends.count == 2)
     #expect(sends.map { $0["revision"] } == [4, 5])
@@ -195,9 +196,10 @@ import Testing
     let room = BotGroupRoom(groupId: "group", threadId: thread)
     let initial = try await api.botGroupHistory(room, retaining: nil)
     var outgoing = BotGroupOutgoing()
-    let send = try #require(outgoing.begin(text))
+    let post = try BotGroupPost(text: text, attachments: [])
+    let send = try #require(outgoing.begin(post))
     let key = send.id.uuidString.lowercased()
-    let sendTask = Task { try await api.sendToBotGroup(room, revision: 4, messageId: send.id, text: send.text) }
+    let sendTask = Task { try await api.sendToBotGroup(room, revision: 4, messageId: send.id, text: send.post.text) }
     await eventually("a send awaiting its receipt") { sent.get() != nil }
     let pending = try #require(outgoing.rows(in: initial).last)
     #expect(pending.id == "post:\(key)" && pending.delivery == .sending)
@@ -214,7 +216,7 @@ import Testing
     let receipt = try await sendTask.value
     #expect(receipt.sequence == 2)
     let accepted = outgoing.acknowledge(receipt)
-    #expect(accepted == text && !outgoing.isSending)
+    #expect(accepted == post && !outgoing.isSending)
     #expect(outgoing.rows(in: initial).last?.id == pending.id)
     #expect(outgoing.rows(in: initial).last?.delivery == nil)
 
@@ -238,20 +240,107 @@ import Testing
 
   @Test func readCanConfirmFirstAndTheLateReceiptCannotSettleAnotherSend() async throws {
     var outgoing = BotGroupOutgoing()
-    let send = try #require(outgoing.begin("first"))
-    let stored = Self.post(1, id: send.id.uuidString.lowercased(), text: send.text)
+    let first = try BotGroupPost(text: "first", attachments: [])
+    let send = try #require(outgoing.begin(first))
+    let stored = Self.post(1, id: send.id.uuidString.lowercased(), text: first.text)
     let history = try await BotGroupHistory.recent(retaining: nil) { _, _ in
       try JSONValue.object(["group": Self.group, "messages": [stored], "hasEarlier": false]).decode()
     }
     let accepted = outgoing.reconcile(history)
-    #expect(accepted == "first")
-    let second = try #require(outgoing.begin("second"))
+    #expect(accepted == first)
+    let next = try BotGroupPost(text: "second", attachments: [])
+    let second = try #require(outgoing.begin(next))
     let lateReceipt = outgoing.acknowledge(try stored.decode())
     let lateFailure = outgoing.fail(send.id)
     #expect(lateReceipt == nil && !lateFailure && outgoing.isSending)
     let rows = outgoing.rows(in: history)
     #expect(rows.count == 2)
     #expect(rows.last?.id == "post:\(second.id.uuidString.lowercased())")
+  }
+
+  @Test(arguments: [false, true]) func uploadsGroupAttachmentsToTheSelectedRoomAndRetriesTheSamePost(inThread: Bool) async throws {
+    let groupSession = "bot-group-member-main"
+    let threadSession = "bot-group-member-thread"
+    let selected = inThread ? threadSession : groupSession
+    let thread = inThread ? "thread" : nil
+    let room = BotGroupRoom(groupId: "group", threadId: thread)
+    let root = "/store/agent-session-attachments/"
+    let imageName = "Synthetic.png"
+    let fileName = "Field Notes @ Lab's.pdf"
+    let imagePath = root + "image/" + imageName
+    let filePath = root + "file/" + fileName
+    let stored = LockedBox<JSONValue?>(nil)
+    let host = FakeHost { request, socket in
+      let params = request["params"]
+      switch request["method"]?.stringValue {
+      case "bots.groups.read":
+        var group = Self.group.objectValue ?? [:]
+        let member = params?["threadId"] == "thread" ? threadSession : groupSession
+        group["members"] = [["botId": "bot", "sessionId": .string(member)]]
+        socket.succeed(request, ["group": .object(group), "messages": [], "hasEarlier": false])
+      case "agentSessionAttachment.uploadStart":
+        socket.succeed(request, ["uploadId": params?["name"] == .string(imageName) ? "image" : "file"])
+      case "agentSessionAttachment.uploadCommit":
+        socket.succeed(request, ["path": .string(params?["uploadId"] == "image" ? imagePath : filePath)])
+      case "bots.groups.send":
+        if let prior = stored.get() {
+          socket.succeed(request, ["message": prior])
+        } else {
+          var message = Self.post(1, id: params?["messageId"]?.stringValue, text: params?["text"]?.stringValue ?? "", thread: thread).objectValue ?? [:]
+          if params?["images"] != nil { message["images"] = [["name": .string(imageName), "path": .string(imagePath)]] }
+          stored.set(.object(message))
+          socket.drop()
+        }
+      default: socket.succeed(request, .null)
+      }
+    }
+    let api = await AttachmentTests.api(host)
+    let history = try await api.botGroupHistory(room, retaining: nil)
+    let member = try #require(history.attachmentSessionId)
+    #expect(member == selected)
+    var image = OutgoingAttachment(kind: .image, name: imageName, data: Data([1, 2, 3]))
+    var file = OutgoingAttachment(kind: .file, name: fileName, data: Data("synthetic".utf8))
+    image.uploadedPath = try await api.uploadFile(image.data, name: image.name, sessionId: member)
+    file.uploadedPath = try await api.uploadFile(file.data, name: file.name, sessionId: member)
+    let post = try BotGroupPost(text: inThread ? "@Sage Bot please review" : "", attachments: inThread ? [file, image] : [file])
+    let reference = "@\"\(filePath)\""
+    #expect(post.text == (inThread ? "@Sage Bot please review\n" + reference : reference))
+    #expect(post.imagePaths == (inThread ? [imagePath] : []))
+    var outgoing = BotGroupOutgoing()
+    let first = try #require(outgoing.begin(post))
+    await #expect(throws: ConnectionError.interrupted) {
+      _ = try await api.sendToBotGroup(room, revision: 4, messageId: first.id, text: post.text, images: post.imagePaths)
+    }
+    let failed = outgoing.fail(first.id)
+    #expect(failed)
+    let retry = try #require(outgoing.begin(post))
+    #expect(retry.id == first.id)
+    let accepted = try await api.sendToBotGroup(room, revision: 4, messageId: retry.id, text: post.text, images: post.imagePaths)
+    #expect(accepted.images?.map(\.name) ?? [] == (inThread ? [imageName] : []))
+    let requests = host.seenRequests
+    let starts = requests.filter { $0["method"] == "agentSessionAttachment.uploadStart" }
+    #expect(starts.count == 2 && starts.allSatisfy { $0["params"]?["sessionId"] == .string(selected) })
+    #expect(!requests.contains { $0["method"] == "clipboard.startImageUpload" })
+    let sends = requests.filter { $0["method"] == "bots.groups.send" }.compactMap { $0["params"] }
+    #expect(sends.count == 2 && sends.first == sends.last)
+    #expect(sends.first?["threadId"]?.stringValue == thread)
+    #expect(sends.first?["images"]?.arrayValue == (inThread ? [.string(imagePath)] : nil))
+    await api.connection.close()
+  }
+
+  @Test func attachmentAdmissionRequiresBothCapabilitiesAndACurrentLocalRoomMember() async throws {
+    let groupCapability = JSONValue.string(HostCapability.botGroupAttachments)
+    let phoneCapability = JSONValue.string(HostCapability.phoneAttachments)
+    #expect(!BotGroupHistory.supportsAttachments(on: nil))
+    #expect(!BotGroupHistory.supportsAttachments(on: HostStatus(["capabilities": [phoneCapability]])))
+    #expect(!BotGroupHistory.supportsAttachments(on: HostStatus(["capabilities": [groupCapability]])))
+    #expect(BotGroupHistory.supportsAttachments(on: HostStatus(["capabilities": [groupCapability, phoneCapability]])))
+    var remoteOnly = Self.group.objectValue ?? [:]
+    remoteOnly["members"] = [["botId": "invalid", "sessionId": "standalone-chat"]]
+    remoteOnly["remoteMembers"] = [["name": "Remote", "computer": "Other host"]]
+    let page: BotGroupPage = try JSONValue.object(["group": .object(remoteOnly), "messages": [], "hasEarlier": false]).decode()
+    let history = try await BotGroupHistory.recent(retaining: nil) { _, _ in page }
+    #expect(history.attachmentSessionId == nil)
   }
 
   @Test func readsOnlyTheRequestedRoom() throws {

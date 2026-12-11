@@ -94,7 +94,7 @@ public struct BotGroupTranscriptRow: Equatable, Identifiable, Sendable {
 public struct BotGroupOutgoing {
   public struct Send: Sendable {
     public let id: UUID
-    public let text: String
+    public let post: BotGroupPost
     fileprivate var delivery: BotGroupTranscriptRow.Delivery = .sending
 
     fileprivate var key: String { id.uuidString.lowercased() }
@@ -107,10 +107,10 @@ public struct BotGroupOutgoing {
 
   public var isSending: Bool { pending?.delivery == .sending }
 
-  public mutating func begin(_ text: String) -> Send? {
-    guard !text.isEmpty, !isSending else { return nil }
-    let id = pending.flatMap { $0.text == text ? $0.id : nil } ?? UUID()
-    let send = Send(id: id, text: text)
+  public mutating func begin(_ post: BotGroupPost) -> Send? {
+    guard !post.preview.isEmpty, !isSending else { return nil }
+    let id = pending.flatMap { $0.post == post ? $0.id : nil } ?? UUID()
+    let send = Send(id: id, post: post)
     pending = send
     return send
   }
@@ -121,18 +121,18 @@ public struct BotGroupOutgoing {
     return true
   }
 
-  public mutating func acknowledge(_ message: BotGroupMessage) -> String? {
+  public mutating func acknowledge(_ message: BotGroupMessage) -> BotGroupPost? {
     guard let pending, pending.key == message.id else { return nil }
     self.pending = nil
     acknowledged[message.id] = message
-    return pending.text
+    return pending.post
   }
 
-  public mutating func reconcile(_ history: BotGroupHistory) -> String? {
+  public mutating func reconcile(_ history: BotGroupHistory) -> BotGroupPost? {
     for message in history.messages { acknowledged.removeValue(forKey: message.id) }
     guard let pending, history.messages.contains(where: { $0.id == pending.key }) else { return nil }
     self.pending = nil
-    return pending.text
+    return pending.post
   }
 
   public func rows(in history: BotGroupHistory) -> [BotGroupTranscriptRow] {
@@ -140,7 +140,7 @@ public struct BotGroupOutgoing {
       ? history.messages : (history.messages + Array(acknowledged.values)).sorted { $0.sequence < $1.sequence }
     var rows = BotGroupTranscriptRow.rows(messages: messages, replies: history.replies)
     if let pending {
-      rows.append(BotGroupTranscriptRow(id: "post:\(pending.key)", content: .owner(text: pending.text, time: nil), delivery: pending.delivery))
+      rows.append(BotGroupTranscriptRow(id: "post:\(pending.key)", content: .owner(text: pending.post.preview, time: nil), delivery: pending.delivery))
     }
     return rows
   }
