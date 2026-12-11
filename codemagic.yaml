@@ -1,0 +1,376 @@
+# Manual-only verification of the frozen Orca iOS group attachment candidate.
+workflows:
+  group-keyboard-preview:
+    name: Group attachments and keyboard - iPhone 17e screenshots
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    triggering: &manual_only
+      events: []
+    environment: &frozen_candidate
+      xcode: '27.2'
+      vars:
+        CANDIDATE_SHA: '26026357d4638630b7ba77ff820a17982131e9b8'
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+    scripts:
+      - &prepare
+        name: Verify the selected Xcode and fetch the frozen public candidate
+        script: |
+          set -euo pipefail
+          : "${CM_BUILD_DIR:?}" "${CM_ENV:?}"
+          export ORCA_OUTPUT="$CM_BUILD_DIR/orca-artifacts"
+          mkdir -p "$ORCA_OUTPUT"
+          exec > >(tee "$ORCA_OUTPUT/environment.log") 2>&1
+
+          test "${CM_TRIGGER_SOURCE:-}" = api
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          sw_vers
+          sysctl -n machdep.cpu.brand_string
+          xcode-select -p
+          version="$(xcodebuild -version)"
+          printf '%s\n' "$version"
+          test "$version" = "$(printf 'Xcode 27.2\nBuild version 27B52')"
+
+          source="$(mktemp -d "${TMPDIR:-/tmp}/orca-source.XXXXXX")"
+          git -C "$source" init --quiet
+          git -C "$source" fetch --no-tags --depth=1 https://github.com/RicardioMu/orca-ios.git "$CANDIDATE_SHA"
+          git -C "$source" checkout --quiet --detach FETCH_HEAD
+          head="$(git -C "$source" rev-parse HEAD)"
+          test "$head" = "$CANDIDATE_SHA"
+          printf 'Workflow checkout: %s\nCandidate checkout: %s\n' "$(git -C "$CM_BUILD_DIR" rev-parse HEAD)" "$head"
+          printf 'ORCA_SOURCE=%s\nORCA_OUTPUT=%s\n' "$source" "$ORCA_OUTPUT" >> "$CM_ENV"
+      - &xcodegen
+        name: Make XcodeGen available
+        script: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Install validation-only in-memory navigation fixture
+        script: |
+          set -euo pipefail
+          cd "$ORCA_SOURCE"
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path.cwd()
+          core = root / "packages" / "OrcaCore"
+          tests = core / "Tests" / "OrcaCoreTests"
+          host = (tests / "OrcaConnectionTests.swift").read_text().split("func waitFor(")[0]
+          desktop = (tests / "E2EEV2Tests.swift").read_text().split("@Suite struct E2EEV2Tests")[0]
+          def stripped(source):
+              return source.replace("import Foundation\n", "").replace("import Testing\n", "").replace("@testable import OrcaCore\n", "").replace("#require(", "fixtureRequire(")
+          require = """private func fixtureRequire<T>(_ value: T?) throws -> T {
+            guard let value else { throw URLError(.cannotParseResponse) }
+            return value
+          }"""
+          (core / "Sources" / "OrcaCore" / "ValidationFixture.swift").write_text(
+              "#if DEBUG && targetEnvironment(simulator)\nimport Foundation\n" +
+              stripped(host) + stripped(desktop) + require + "\n" + "@MainActor\npublic final class GroupNavigationFixture {\n  public let session: HostSession\n  public static let groupId = \"nav-fixture\"\n  private let state: GroupNavigationFixtureState\n\n  public init() {\n    let state = GroupNavigationFixtureState()\n    self.state = state\n    let host = FakeHost { request, socket in\n      switch request[\"method\"]?.stringValue {\n      case \"status.get\":\n        socket.succeed(request, [\"capabilities\": [.string(HostCapability.botGroups)]])\n      case \"bots.groups.list\":\n        socket.succeed(request, [\"groups\": [GroupNavigationFixtureState.group]])\n      case \"bots.groups.read\":\n        state.read(request, socket)\n      case \"runtime.clientEvents.subscribe\":\n        socket.stream(request, [\"type\": \"ready\", \"subscriptionId\": \"nav-fixture-events\"])\n      case \"repos.list\":\n        socket.succeed(request, [\"repos\": []])\n      case \"worktree.ps\":\n        socket.succeed(request, [\"worktrees\": []])\n      case \"bots.list\":\n        socket.succeed(request, [\"botsEnabled\": true, \"bots\": []])\n      default:\n        socket.succeed(request, [:])\n      }\n    }\n    let offer = PairingOffer(endpoint: \"ws://fixture.invalid:6768\", deviceToken: \"token\", publicKeyB64: host.publicKeyB64)\n    session = HostSession(host: PairedHost(name: \"Synthetic desktop\", offer: offer), clientId: \"nav-fixture\", dialer: host, logStore: nil)\n  }\n\n  public func hold(_ thread: Bool) { state.hold(thread) }\n  public func waiting(_ thread: Bool) -> Bool { state.waiting(thread) }\n  public func release(_ thread: Bool, fresh: Bool) { state.release(thread, fresh: fresh) }\n}\n\nprivate final class GroupNavigationFixtureState: @unchecked Sendable {\n  static let group: JSONValue = [\n    \"id\": \"nav-fixture\", \"name\": \"Synthetic check room\", \"hostId\": \"local\", \"revision\": 1,\n    \"createdAt\": 1, \"members\": [], \"threads\": [[\"id\": \"fixture-thread\", \"title\": \"Synthetic check thread\"]]\n  ]\n  private struct Room {\n    var holding = false\n    var fresh = false\n    var queued: [(JSONValue, FakeHostSocket)] = []\n  }\n  private var rooms = [false: Room(), true: Room()]\n  private let lock = NSLock()\n\n  func hold(_ thread: Bool) { lock.withLock { rooms[thread]?.holding = true } }\n  func waiting(_ thread: Bool) -> Bool { lock.withLock { !(rooms[thread]?.queued.isEmpty ?? true) } }\n\n  func release(_ thread: Bool, fresh: Bool) {\n    let requests = lock.withLock {\n      let requests = rooms[thread]?.queued ?? []\n      rooms[thread] = Room(holding: false, fresh: fresh)\n      return requests\n    }\n    for (request, socket) in requests { socket.succeed(request, Self.page(thread, fresh: fresh)) }\n  }\n\n  func read(_ request: JSONValue, _ socket: FakeHostSocket) {\n    let thread = request[\"params\"]?[\"threadId\"] == \"fixture-thread\"\n    let fresh = lock.withLock { () -> Bool? in\n      if rooms[thread]?.holding == true {\n        rooms[thread]?.queued.append((request, socket))\n        return nil\n      }\n      return rooms[thread]?.fresh ?? false\n    }\n    if let fresh { socket.succeed(request, Self.page(thread, fresh: fresh)) }\n  }\n\n  private static func page(_ thread: Bool, fresh: Bool) -> JSONValue {\n    let name = thread ? \"thread\" : \"room\"\n    let posts: [JSONValue] = (1...(fresh ? 2 : 1)).map { sequence in\n      var fields: [String: JSONValue] = [\n        \"id\": .string(\"\\(name)-\\(sequence)\"), \"groupId\": \"nav-fixture\", \"sequence\": .number(Double(sequence)),\n        \"createdAt\": 1787000000000, \"author\": [\"kind\": \"owner\"], \"turns\": [],\n        \"text\": .string(sequence == 1 ? \"Cached \\(name) message\" : \"Fresh \\(name) message\")\n      ]\n      if thread { fields[\"threadId\"] = \"fixture-thread\" }\n      return .object(fields)\n    }\n    return [\"group\": group, \"messages\": .array(posts), \"hasEarlier\": false]\n  }\n}" + "\n#endif\n"
+          )
+          def edit(path, before, after):
+              path = root / path
+              code = path.read_text(encoding="utf-8")
+              assert code.count(before) == 1, path
+              path.write_text(code.replace(before, after), encoding="utf-8")
+          def append(path, extension):
+              path = root / path
+              with path.open("a", encoding="utf-8") as f:
+                  f.write("\n#if DEBUG && targetEnvironment(simulator)\n" + extension + "\n#endif\n")
+          edit("App/AppDelegate.swift", '    #if DEBUG && targetEnvironment(simulator)\n    if ProcessInfo', '''    #if DEBUG && targetEnvironment(simulator)
+              if ProcessInfo.processInfo.arguments.contains("--validate-group-navigation") {
+                window.tintColor = Palette.accentBlue
+                window.makeKeyAndVisible()
+                self.window = window
+                VerifiedGroupNavigation.run(window)
+                return
+              }
+              if ProcessInfo''')
+          append("App/Model/AppModel.swift", """extension AppModel {
+            func installValidationSession(_ session: HostSession) {
+              hosts = [session.host]
+              sessions = [session.host.id: session]
+              loaded = true
+              session.start()
+            }
+          }""")
+          append("App/Bots/BotsViewController.swift", """extension BotsViewController {
+            private func validationIndex(_ id: String) -> IndexPath? {
+              guard let host = model.hosts.first else { return nil }
+              return dataSource?.indexPath(for: .group(hostId: host.id, groupId: id))
+            }
+            func hasValidationGroup(_ id: String) -> Bool { validationIndex(id) != nil }
+            func openValidationGroup(_ id: String) {
+              if let index = validationIndex(id) { collectionView(collection, didSelectItemAt: index) }
+            }
+          }""")
+          edit("App/Bots/BotGroupViewController.swift", """          guard let self else { return }
+                    navigationController?.pushViewController(
+                      BotGroupViewController(session: session, group: group, threadId: thread.id), animated: true)""", """          self?.openGroupThread(thread.id)""")
+          edit("App/Bots/BotGroupViewController.swift", "  private func threadTitle(", """  private func openGroupThread(_ id: String) {
+              navigationController?.pushViewController(
+                BotGroupViewController(session: session, group: group, threadId: id), animated: true)
+            }
+          
+            private func threadTitle(""")
+          append("App/Bots/BotGroupViewController.swift", """extension BotGroupViewController {
+            func openValidationThread(_ id: String) { openGroupThread(id) }
+          
+            var validationMessages: [String] {
+              lines.compactMap { row in
+                if case let .owner(text, _) = row.content { return text }
+                return nil
+              }
+            }
+          
+            func validationVisible(_ text: String) -> Bool {
+              guard isViewLoaded, view.window != nil else { return false }
+              table.layoutIfNeeded()
+              let first = showsEarlier ? 1 : 0
+              return (table.indexPathsForVisibleRows ?? []).contains { index in
+                guard lines.indices.contains(index.row - first),
+                  case let .owner(value, _) = lines[index.row - first].content else { return false }
+                return text == value
+              }
+            }
+          }""")
+          (root / "App" / "Bots" / "VerifiedGroupNavigation.swift").write_text("#if DEBUG && targetEnvironment(simulator)\nimport OrcaCore\nimport UIKit\n\n@MainActor\nenum VerifiedGroupNavigation {\n  private static let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]\n    .appendingPathComponent(\"group-nav-proof\", isDirectory: true)\n\n  private enum Failure: Error { case step(String) }\n\n  static func run(_ window: UIWindow) {\n    Task {\n      do {\n        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)\n        try await verify(window)\n        try mark(\"PASS real UIKit group and thread push/pop and warm history\")\n      } catch {\n        try? mark(\"FAIL \\(error)\")\n      }\n    }\n  }\n\n  private static func verify(_ window: UIWindow) async throws {\n    let fixture = GroupNavigationFixture()\n    AppModel.shared.installValidationSession(fixture.session)\n    let home = HomeTabController()\n    window.rootViewController = home\n    try await until(\"selected Bots tab\") {\n      home.open(.bots)\n      return (home.selectedTab?.viewController as? UINavigationController)?.topViewController is BotsViewController\n    }\n    guard let navigation = home.selectedTab?.viewController as? UINavigationController,\n      let list = navigation.topViewController as? BotsViewController else { throw Failure.step(\"Bots list missing\") }\n    try await until(\"room is listed\") { list.hasValidationGroup(GroupNavigationFixture.groupId) }\n    try await pause()\n    func snap(_ name: String) throws { try capture(window, name) }\n    guard barShown(home.tabBar, in: window) else { throw Failure.step(\"tab bar should be visible on Bots\") }\n    try snap(\"01-bots\")\n    fixture.hold(false)\n    list.openValidationGroup(GroupNavigationFixture.groupId)\n    try await until(\"cold group read held\") { fixture.waiting(false) }\n    try await pause()\n    guard let group = navigation.topViewController as? BotGroupViewController,\n      group.validationMessages.isEmpty,\n      group.title == \"Synthetic check room\",\n      !barShown(home.tabBar, in: window) else { throw Failure.step(\"cold group / tab bar\") }\n    try snap(\"02-group-cold\")\n    try mark(\"PASS cold room has no messages while first read is held; bar hidden\")\n    fixture.release(false, fresh: false)\n    try await until(\"group history loaded\") { group.validationVisible(\"Cached room message\") }\n    try snap(\"03-group-loaded\")\n\n    group.openValidationThread(\"fixture-thread\")\n    try await until(\"thread loaded\") {\n      guard let screen = navigation.topViewController as? BotGroupViewController else { return false }\n      return screen.title == \"Synthetic check thread\" && screen.validationVisible(\"Cached thread message\")\n    }\n    try await pause()\n    guard let thread = navigation.topViewController as? BotGroupViewController,\n      thread.validationMessages == [\"Cached thread message\"],\n      !barShown(home.tabBar, in: window) else { throw Failure.step(\"thread history / tab bar\") }\n    try snap(\"04-thread-loaded\")\n    navigation.popViewController(animated: true)\n    try await pause()\n    guard navigation.topViewController === group, !barShown(home.tabBar, in: window) else { throw Failure.step(\"thread pop to group\") }\n    try snap(\"05-back-to-group\")\n\n    fixture.hold(true)\n    group.openValidationThread(\"fixture-thread\")\n    try await until(\"warm thread read held\") { fixture.waiting(true) }\n    try await pause()\n    guard let warmThread = navigation.topViewController as? BotGroupViewController,\n      warmThread !== thread, warmThread.validationVisible(\"Cached thread message\"),\n      !barShown(home.tabBar, in: window) else { throw Failure.step(\"thread cache before reply\") }\n    try snap(\"06-thread-warm\")\n    fixture.release(true, fresh: true)\n    try await until(\"thread refreshed\") { warmThread.validationVisible(\"Fresh thread message\") }\n    try snap(\"07-thread-refreshed\")\n    try mark(\"PASS thread cache paints before read reply; refresh adds new message; push and pop to group keep bar hidden\")\n\n    navigation.popToRootViewController(animated: true)\n    try await pause()\n    guard navigation.topViewController === list, barShown(home.tabBar, in: window) else { throw Failure.step(\"bar did not restore on Bots\") }\n    try snap(\"08-back-to-bots\")\n\n    fixture.hold(false)\n    list.openValidationGroup(GroupNavigationFixture.groupId)\n    try await until(\"warm group read held\") { fixture.waiting(false) }\n    try await pause()\n    guard let warmRoom = navigation.topViewController as? BotGroupViewController,\n      warmRoom !== group, warmRoom.validationVisible(\"Cached room message\"),\n      warmRoom.validationMessages == [\"Cached room message\"],\n      !barShown(home.tabBar, in: window) else { throw Failure.step(\"room cache before reply\") }\n    try snap(\"09-group-warm\")\n    fixture.release(false, fresh: true)\n    try await until(\"room refreshed\") { warmRoom.validationVisible(\"Fresh room message\") }\n    try snap(\"10-group-refreshed\")\n    try mark(\"PASS room cache paints before read reply; refresh adds new message; bar restored on Bots\")\n    fixture.session.stop()\n  }\n\n  private static func until(_ step: String, _ condition: () -> Bool) async throws {\n    for _ in 0..<60 {\n      if condition() { return }\n      try await Task.sleep(for: .milliseconds(120))\n    }\n    throw Failure.step(step)\n  }\n\n  private static func pause() async throws { try await Task.sleep(for: .milliseconds(750)) }\n\n  private static func barShown(_ bar: UITabBar, in window: UIWindow) -> Bool {\n    guard bar.window === window else { return false }\n    var current: UIView? = bar\n    while let view = current {\n      if view.isHidden || view.alpha < 0.05 { return false }\n      current = view.superview\n    }\n    let rect = bar.convert(bar.bounds, to: window).intersection(window.bounds)\n    return !rect.isNull && rect.height > 24\n  }\n\n  private static func mark(_ text: String) throws {\n    let file = folder.appendingPathComponent(\"navigation.log\")\n    let old = (try? String(contentsOf: file, encoding: .utf8)) ?? \"\"\n    try (old + text + \"\\n\").write(to: file, atomically: true, encoding: .utf8)\n  }\n\n  private static func capture(_ window: UIWindow, _ name: String) throws {\n    let picture = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in\n      window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)\n    }\n    guard let bytes = picture.pngData() else { throw Failure.step(\"screenshot \\(name)\") }\n    try bytes.write(to: folder.appendingPathComponent(name + \".png\"))\n  }\n}\n#endif\n", encoding="utf-8")
+          PY
+      - name: Build the frozen Debug app for the iOS Simulator
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/simulator-build.log") 2>&1
+          cd "$ORCA_SOURCE"
+          xcodegen --quiet
+          xcodebuild -project Orca.xcodeproj -scheme Orca -configuration Debug -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$ORCA_SOURCE/.build/preview-build" -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO build
+      - name: Capture the synthetic room on iOS 27.2
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/simulator.log") 2>&1
+          xcrun simctl list runtimes available -j > "$ORCA_OUTPUT/runtimes.json"
+          xcrun simctl list devices available -j > "$ORCA_OUTPUT/devices.json"
+          udid="$(python3 - "$ORCA_OUTPUT/runtimes.json" "$ORCA_OUTPUT/devices.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          runtime_id = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+          runtimes = json.loads(Path(sys.argv[1]).read_text())["runtimes"]
+          if not any(r["identifier"] == runtime_id and r["isAvailable"] for r in runtimes):
+              raise SystemExit("iOS 27.2 simulator runtime is unavailable")
+          devices = json.loads(Path(sys.argv[2]).read_text())["devices"].get(runtime_id, [])
+          device = next((d for d in devices if d["name"] == "iPhone 17e" and d["isAvailable"]), None)
+          if device is None:
+              raise SystemExit("No available iPhone 17e on iOS 27.2")
+          print(device["udid"])
+          PY
+          )"
+          printf 'Simulator: iPhone 17e, iOS 27.2 (%s)\n' "$udid"
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool NO
+          xcrun simctl bootstatus "$udid" -b
+
+          app="$ORCA_SOURCE/.build/preview-build/Build/Products/Debug-iphonesimulator/Orca.app"
+          bundle=com.thm.orcaios
+          xcrun simctl install "$udid" "$app"
+
+          # Prewarm the first software-keyboard opening and attempt to suppress its swipe tutorial.
+          xcrun simctl spawn "$udid" defaults write -g KeyboardContinuousPathEnabled -bool false || true
+          xcrun simctl spawn "$udid" defaults write -g KeyboardShowContinuousPathIntroduction -bool false || true
+          xcrun simctl spawn "$udid" defaults write -g KeyboardContinuousPathIntroductionShown -bool true || true
+          xcrun simctl launch "$udid" "$bundle" --preview-bot-group --preview-group-keyboard
+          sleep 10
+
+          cat > "$ORCA_OUTPUT/preview-readiness.swift" <<'SWIFT'
+          import CoreGraphics
+          import Foundation
+          import ImageIO
+          
+          let arguments = CommandLine.arguments
+          let url = URL(fileURLWithPath: arguments[1])
+          guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { exit(2) }
+          let width = 400
+          let height = 866
+          var frame = [UInt8](repeating: 0, count: width * height * 4)
+          let drawn = frame.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
+              bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+          }
+          guard drawn else { exit(2) }
+          func pixel(_ x: Double, _ y: Double, flipped: Bool) -> (Int, Int, Int) {
+            let row = Int(Double(height) * (flipped ? 1 - y : y))
+            let index = (row * width + Int(Double(width) * x)) * 4
+            return (Int(frame[index]), Int(frame[index + 1]), Int(frame[index + 2]))
+          }
+          func gray(_ x: Double, _ y: Double, flipped: Bool) -> Int {
+            let (r, g, b) = pixel(x, y, flipped: flipped)
+            return (r + g + b) / 3
+          }
+          func titleContrast(_ flipped: Bool) -> Int {
+            let values = stride(from: 0.33, to: 0.67, by: 0.004).flatMap { x in
+              stride(from: 0.073, to: 0.101, by: 0.002).map { y in gray(x, y, flipped: flipped) }
+            }
+            return (values.max() ?? 0) - (values.min() ?? 0)
+          }
+          let flipped = titleContrast(true) > titleContrast(false)
+          let hasTitle = titleContrast(flipped) > 120
+          let rowScores = [0.685, 0.719, 0.744].enumerated().map { index, y in
+            (0..<7).filter { column in
+              let x = 0.055 + Double(column) * 0.1
+              let first = gray(x, y, flipped: flipped)
+              let second = gray(x + 0.05, y, flipped: flipped)
+              return (index == 2 ? second - first : first - second) > 17
+            }.count
+          }
+          let hasKeyboard = rowScores.filter { $0 >= 5 }.count >= 2
+          let section = arguments[2]
+          let thumbnail = stride(from: 0.065, to: 0.15, by: 0.01).contains { x in
+            stride(from: 0.39, to: 0.87, by: 0.008).contains { y in
+              let (r, g, b) = pixel(x, y, flipped: flipped)
+              return r < 70 && g > 85 && b > 175 && b - g > 35
+            }
+          }
+          let ready = hasTitle && (!section.hasSuffix("keyboard") || hasKeyboard)
+              && (!section.hasPrefix("attachments") || thumbnail)
+          print("ready=\(ready) title=\(hasTitle) keyboard=\(hasKeyboard) thumbnail=\(thumbnail) keyRows=\(rowScores)")
+          exit(ready ? 0 : 1)
+          SWIFT
+          xcrun swiftc "$ORCA_OUTPUT/preview-readiness.swift" -o "$ORCA_SOURCE/preview-readiness"
+
+          capture() {
+            local appearance="$1" section="$2"
+            shift 2
+            local path="$ORCA_OUTPUT/group-$appearance-$section.png"
+            local frame="$ORCA_SOURCE/preview-frame.png"
+            local launch attempt
+            xcrun simctl ui "$udid" appearance "$appearance"
+            for launch in 1 2 3; do
+              xcrun simctl terminate "$udid" "$bundle" >/dev/null 2>&1 || true
+              sleep 2
+              xcrun simctl launch "$udid" "$bundle" --preview-bot-group "$@"
+              sleep 8
+              for attempt in 1 2 3 4; do
+                xcrun simctl io "$udid" screenshot "$frame"
+                printf '%s %s launch=%s capture=%s ' "$appearance" "$section" "$launch" "$attempt"
+                if "$ORCA_SOURCE/preview-readiness" "$frame" "$section"; then
+                  mv "$frame" "$path"
+                  return 0
+                fi
+                sleep 4
+              done
+            done
+            cp "$frame" "$ORCA_OUTPUT/failed-$appearance-$section.png"
+            printf 'Preview never became ready: %s %s\n' "$appearance" "$section" >&2
+            return 1
+          }
+          capture_failures=0
+          for appearance in light dark; do
+            capture "$appearance" top --preview-group-top || capture_failures=1
+            capture "$appearance" keyboard --preview-group-keyboard || capture_failures=1
+            capture "$appearance" history-keyboard --preview-group-top --preview-group-keyboard || capture_failures=1
+            capture "$appearance" attachments --preview-group-attachments || capture_failures=1
+            capture "$appearance" attachments-keyboard --preview-group-attachments --preview-group-keyboard || capture_failures=1
+          done
+          test "$capture_failures" -eq 0
+      - name: Verify the actual UIKit push and cached first paint
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/group-navigation.log") 2>&1
+          udid="$(python3 -c 'from pathlib import Path; import re,sys; log=Path(sys.argv[1]).read_text(); print(re.search(r"Simulator: iPhone 17e, iOS 27\.2 \(([A-Fa-f0-9-]+)\)",log)[1])' "$ORCA_OUTPUT/simulator.log")"
+          bundle=com.thm.orcaios
+          xcrun simctl terminate "$udid" "$bundle" >/dev/null 2>&1 || true
+          xcrun simctl ui "$udid" appearance light
+          xcrun simctl launch "$udid" "$bundle" --validate-group-navigation
+          container="$(xcrun simctl get_app_container "$udid" "$bundle" data)"
+          proof="$container/Documents/group-nav-proof"
+          for attempt in $(seq 1 50); do
+            if test -f "$proof/navigation.log" && grep -Eq '^FAIL |^PASS real UIKit' "$proof/navigation.log"; then
+              cp "$proof/"*.png "$ORCA_OUTPUT/" 2>/dev/null || true
+              cat "$proof/navigation.log"
+              grep -q '^PASS real UIKit' "$proof/navigation.log"
+              exit
+            fi
+            sleep 2
+          done
+          if test -f "$proof/navigation.log"; then cat "$proof/navigation.log"; fi
+          if test -d "$proof"; then cp "$proof/"*.png "$ORCA_OUTPUT/" 2>/dev/null || true; fi
+          xcrun simctl io "$udid" screenshot "$ORCA_OUTPUT/navigation-timeout.png"
+          echo 'Timed out waiting for the UIKit navigation fixture' >&2
+          exit 1
+    artifacts:
+      - orca-artifacts/*.log
+      - orca-artifacts/*.json
+      - orca-artifacts/*.png
+
+  orca-core-tests:
+    name: OrcaCore Swift tests
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    triggering: *manual_only
+    environment: *frozen_candidate
+    scripts:
+      - *prepare
+      - name: Run OrcaCore tests at the frozen commit
+        script: |
+          set -euo pipefail
+          cd "$ORCA_SOURCE/packages/OrcaCore"
+          swift test 2>&1 | tee "$ORCA_OUTPUT/orcacore.log"
+    artifacts:
+      - orca-artifacts/*.log
+
+  unsigned-iphoneos-ipa:
+    name: Optional unsigned iPhone IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 45
+    triggering: *manual_only
+    environment: *frozen_candidate
+    scripts:
+      - *prepare
+      - *xcodegen
+      - name: Build and verify an unsigned App and Widget
+        script: |
+          set -euo pipefail
+          exec > >(tee "$ORCA_OUTPUT/ipa-build.log") 2>&1
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          cd "$ORCA_SOURCE"
+          stage="$(mktemp -d "${TMPDIR:-/tmp}/orca-ipa.XXXXXX")"
+          trap 'rm -rf -- "$stage"' EXIT
+          name="Orca-iOS-${CANDIDATE_SHA:0:7}-unsigned.ipa"
+          scripts/ipa.sh "$stage/$name"
+
+          mkdir "$stage/extracted"
+          unzip -q "$stage/$name" -d "$stage/extracted"
+          app="$stage/extracted/Payload/Orca.app"
+
+          verify_bundle() {
+            local bundle="$1" identifier="$2" executable platform load_commands
+            test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Info.plist")" = "$identifier"
+            executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")"
+            test -x "$bundle/$executable"
+            test "$(xcrun lipo -archs "$bundle/$executable")" = arm64
+            platform="$(xcrun vtool -show-build "$bundle/$executable" | awk '$1 == "platform" { print $2 }')"
+            test "$platform" = IOS
+            test ! -e "$bundle/_CodeSignature"
+            test ! -e "$bundle/embedded.mobileprovision"
+            load_commands="$(xcrun otool -l "$bundle/$executable")"
+            if grep -F 'LC_CODE_SIGNATURE' <<< "$load_commands"; then
+              printf 'Unexpected signature in %s\n' "$identifier" >&2
+              return 1
+            fi
+            printf '%s: iphoneos arm64, unsigned\n' "$identifier"
+          }
+
+          test -x "$app/Orca"
+          verify_bundle "$app" com.thm.orcaios
+          verify_bundle "$app/PlugIns/OrcaWidgets.appex" com.thm.orcaios.widgets
+          (cd "$stage" && shasum -a 256 "$name" | tee "$ORCA_OUTPUT/$name.sha256")
+          mv "$stage/$name" "$ORCA_OUTPUT/$name"
+    artifacts:
+      - orca-artifacts/*.log
+      - orca-artifacts/*.ipa
+      - orca-artifacts/*.sha256
